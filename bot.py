@@ -14,8 +14,8 @@ bot.py — MAX-бот РСО Портал, Горизонт 1.
     справочники и показания читаются напрямую из БД (database).
 
 Инварианты:
-  - Какое поле показаний ожидается, определяется ТОЛЬКО состоянием
-    (WAITING_VALUE1 / WAITING_VALUE2), отдельных флагов нет.
+  - Какая пара «шкала, зона» ожидается при вводе показаний, определяется
+    ТОЛЬКО числом уже введённых значений (meter_values), отдельных флагов нет.
   - Ключи незавершённых флоу перечислены в _FLOW_KEYS и сбрасываются
     централизованно через _clear_flow().
   - Все сообщения клиенту идут через send_message / send_buttons,
@@ -47,6 +47,7 @@ from urllib.parse import urlparse
 import httpx
 from apscheduler.schedulers.background import BackgroundScheduler
 
+import analytics
 import client_api
 import database as db
 from config import (
@@ -72,6 +73,7 @@ from rso_bot import max_transport, operator_chat
 from rso_bot import scheduler as bot_scheduler
 from rso_bot import states as session_states
 from rso_bot.flows import (
+    accounts,
     ai_assistant,
     appeals,
     appointments,
@@ -238,7 +240,18 @@ def send_main_menu(chat_id: int, text: str = "Выберите действие:
     Главное меню — показывается сразу без авторизации (раздел 6.2 ТЗ).
     ЛС-зависимые функции спрашивают ЛС внутри своего флоу.
     """
+    state = _get_state(chat_id)
+    state.pop("flow_ls", None)
+    state.pop("after_account_select", None)
+    authenticated = _is_authenticated(chat_id)
     enabled = operator_chat.get_module_settings()
+    access = operator_chat.get_module_access_settings()
+    try:
+        operator_available = (
+            operator_chat.has_active_operators() if enabled.get("operator") else False
+        )
+    except sqlite3.DatabaseError:
+        operator_available = False
     options = [
         ("appeal", "📝 Подать обращение", "appeal_start"),
         ("appeal_status", "📋 Проверить статус обращения", "my_appeals"),
@@ -247,9 +260,18 @@ def send_main_menu(chat_id: int, text: str = "Выберите действие:
         ("ai", "🤖 Спросить у ИИ-помощника", "ai_start"),
         ("receipt", "📄 Последняя квитанция", "kvitanciya"),
         ("appointment", "🗓️ Записаться на приём", "appointment_start"),
+        ("operator", "🎧 Связаться с оператором", "operator_start"),
+        ("accounts", "👤 Мои лицевые счета", "accounts_list"),
     ]
-    rows = [[_cb(label, payload)] for key, label, payload in options if enabled.get(key)]
-    if enabled.get("auth") and ENABLE_1C_INTEGRATION and not _get_saved_ls(chat_id):
+    rows = [
+        [_cb(label, payload)] for key, label, payload in options
+        if enabled.get(key) and (
+            authenticated
+            or key == "auth"
+            or access.get(key, {}).get("allow_unauthenticated", False)
+        ) and (key != "operator" or operator_available)
+    ]
+    if not authenticated:
         rows.insert(0, [_cb("🔐 Авторизоваться", "auth_1c")])
     return send_buttons(chat_id, text, rows) if rows else send_message(chat_id, text)
 
@@ -259,6 +281,75 @@ def send_main_menu(chat_id: int, text: str = "Выберите действие:
 def _get_saved_ls(chat_id: int) -> str | None:
     """Compatibility wrapper for loading a saved account."""
     return auth.get_saved_ls(chat_id, _account_dependencies())
+
+
+def _is_authenticated(chat_id: int) -> bool:
+    """Use only durable MAX↔account relations as authorization truth."""
+    try:
+        return bool(db.list_account_bindings(chat_id))
+    except sqlite3.DatabaseError:
+        log.error("Не удалось проверить авторизацию по привязкам лицевых счетов")
+        return False
+
+
+def _bound_account_numbers(chat_id: int) -> set[str] | None:
+    """Return current durable memberships, or ``None`` when they cannot be read."""
+    try:
+        return {str(row["ls"]) for row in db.list_account_bindings(chat_id)}
+    except sqlite3.DatabaseError:
+        log.error("Не удалось проверить привязки лицевых счетов")
+        return None
+
+
+def _cancel_revoked_account_flow(chat_id: int, state: dict | None = None) -> None:
+    """Cancel a stale LS-bound action without substituting another account."""
+    if state is None:
+        state = _get_state(chat_id)
+    _clear_flow(state)
+    state.pop("ls", None)
+    state.pop("authorized_1c", None)
+    _touch(state)
+    send_main_menu(
+        chat_id,
+        "Выбранный лицевой счёт больше не привязан. Начните действие заново.",
+    )
+
+
+def _ensure_bound_flow_account(
+    chat_id: int,
+    continuation: str,
+    *,
+    selected: str | None = None,
+) -> str | None:
+    """Validate a selected account immediately before an LS-bound transition.
+
+    Revocation clears both compatibility and canonical selection caches.  The
+    original scenario is then restarted through the common 0/1/N selector, so
+    a stale in-memory account can never reach a side effect.
+    """
+    state = _get_state(chat_id)
+    account = selected or state.get("flow_ls") or state.get("ls")
+    bindings = _bound_account_numbers(chat_id)
+    if bindings is None:
+        state.pop("flow_ls", None)
+        state.pop("ls", None)
+        send_main_menu(chat_id, "Не удалось проверить привязку лицевого счёта.")
+        return None
+    if account and str(account) in bindings:
+        account = str(account)
+        state["flow_ls"] = account
+        state["ls"] = account
+        return account
+
+    if account:
+        _cancel_revoked_account_flow(chat_id, state)
+        return None
+
+    state.pop("flow_ls", None)
+    state.pop("ls", None)
+    state.pop("appeal_status_ls", None)
+    _request_ls(chat_id, continuation)
+    return None
 
 
 def _save_ls(chat_id: int, ls: str, fio: str | None = None) -> None:
@@ -293,6 +384,7 @@ def _account_dependencies() -> auth.AccountDependencies:
         get_ls=db.get_ls,
         integration_enabled=ENABLE_1C_INTEGRATION,
         logger=log,
+        list_account_bindings=db.list_account_bindings,
     )
 
 
@@ -314,12 +406,16 @@ def _clear_flow(st: dict) -> None:
 
 
 def _reset_meter_input(st: dict) -> None:
-    """Сбрасывает введённые значения показаний, ставит ожидание Т1."""
+    """Сбрасывает введённые значения показаний, ставит ожидание первой пары."""
     _get_session_manager().reset_meter_input(st)
 
 
 def _request_ls(chat_id: int, after: str) -> None:
     """Compatibility wrapper for requesting an account."""
+    state = _get_state(chat_id)
+    if state.pop("revoked_selected_ls", None):
+        _cancel_revoked_account_flow(chat_id, state)
+        return
     auth.request_ls(chat_id, after, _auth_flow_dependencies())
 
 
@@ -328,18 +424,48 @@ def _start_1c_auth(chat_id: int, after: str | None = None) -> None:
     auth.start_1c_auth(chat_id, after, _auth_flow_dependencies())
 
 
+def _account_management_dependencies() -> accounts.AccountManagementDependencies:
+    return accounts.AccountManagementDependencies(
+        list_bindings=db.list_account_bindings,
+        make_callback=_cb,
+        send_buttons=send_buttons,
+        start_auth=_start_1c_auth,
+        unlink_binding=db.self_unlink_bot_user_account,
+        send_main_menu=send_main_menu,
+    )
+
+
+def _show_accounts(chat_id: int) -> None:
+    accounts.show(chat_id, _account_management_dependencies())
+
+
+def _cb_account_unlink(chat_id: int, st: dict, arg: str) -> None:
+    _clear_flow(st)
+    accounts.confirm_unlink(chat_id, arg, _account_management_dependencies())
+
+
+def _cb_account_unlink_yes(chat_id: int, st: dict, arg: str) -> None:
+    try:
+        accounts.unlink(chat_id, arg, _account_management_dependencies())
+    except operator_chat.DeliveryInProgressError as exc:
+        send_message(chat_id, str(exc))
+    except sqlite3.DatabaseError:
+        _clear_flow(st)
+        log.error("Не удалось отвязать лицевой счёт chat_id=%s", chat_id)
+        send_main_menu(chat_id, "⚠️ Не удалось отвязать лицевой счёт. Попробуйте позже.")
+    else:
+        _clear_flow(st)
+        if str(st.get("ls")) == arg:
+            # Compatibility cache must not keep pointing at the removed account.
+            st.pop("ls", None)
+            st.pop("authorized_1c", None)
+
+
 # ── Ввод и валидация показаний ────────────────────────────────────────────────
 
-def _parse_reading(chat_id: int, text: str) -> float | None:
+def _parse_reading(chat_id: int, text: str) -> str | None:
     """Compatibility wrapper for parsing an entered meter reading."""
     return readings.parse_reading(chat_id, text, _reading_dependencies())
-
-
-def _current_reading(ls: str, meter: dict, col: str, initial_key: str) -> float:
-    """Compatibility wrapper for resolving a meter's current reading."""
-    return readings.current_reading(
-        ls, meter, col, initial_key, _reading_dependencies()
-    )
 
 
 # ── Флоу подачи обращения (раздел 6.4, шаги 1–4) ────────────────────────────
@@ -376,11 +502,14 @@ def _appeal_dependencies() -> appeals.AppealDependencies:
 
 def _start_appeal(chat_id: int) -> None:
     """Compatibility wrapper for starting the extracted appeal flow."""
+    if not _get_saved_ls(chat_id):
+        _request_ls(chat_id, "appeal_start")
+        return
     appeals.start_appeal(chat_id, _appeal_dependencies())
 
 
 def _start_appeal_draft(chat_id: int, body: str) -> None:
-    appeals.start_appeal(chat_id, _appeal_dependencies(), draft_body=body)
+    appeals.start_appeal(chat_id, _appeal_dependencies(), draft_body=body, source="ai")
 
 
 def _appeal_set_category(chat_id: int, category: str) -> None:
@@ -400,19 +529,29 @@ def _appeal_got_ls(chat_id: int, ls_input: str) -> None:
 
 def _submit_appeal(chat_id: int, ls: str) -> None:
     """Compatibility wrapper for submitting an extracted appeal flow."""
-    appeals.submit_appeal(chat_id, ls, _appeal_dependencies())
+    account = _ensure_bound_flow_account(chat_id, "appeal", selected=ls)
+    if account:
+        appeals.submit_appeal(chat_id, account, _appeal_dependencies())
 
 
 # ── Флоу «Мои обращения» ─────────────────────────────────────────────────────
 
 def _show_my_appeals(chat_id: int) -> None:
     """Compatibility wrapper for listing active appeals."""
+    account = _get_saved_ls(chat_id)
+    if not account:
+        _request_ls(chat_id, "my_appeals")
+        return
+    account = _ensure_bound_flow_account(chat_id, "my_appeals", selected=account)
+    if not account:
+        return
+    _get_state(chat_id)["appeal_status_ls"] = account
     appeals.show_my_appeals(chat_id, _appeal_dependencies())
 
 
 # ── Движок FAQ (раздел 6.3) ──────────────────────────────────────────────────
 
-def _faq_dependencies() -> faq.FaqDependencies:
+def _faq_dependencies(chat_id: int | None = None) -> faq.FaqDependencies:
     """Build FAQ dependencies from runtime patch points in this entry point."""
     return faq.FaqDependencies(
         list_scripts=client_api.list_scripts,
@@ -428,36 +567,41 @@ def _faq_dependencies() -> faq.FaqDependencies:
         script_list_state=S.SCRIPT_LIST,
         script_node_state=S.SCRIPT_NODE,
         menu_state=S.MENU,
-        operator_available=operator_chat.has_active_operators,
-        ai_available=lambda: operator_chat.module_enabled("ai"),
+        operator_available=lambda: operator_chat.has_active_operators() and (
+            operator_chat.module_accessible("operator", authenticated=_is_authenticated(chat_id))
+            if chat_id is not None else operator_chat.module_enabled("operator")
+        ),
+        ai_available=lambda: operator_chat.module_accessible("ai", authenticated=_is_authenticated(chat_id)) if chat_id is not None else operator_chat.module_enabled("ai"),
+        appeal_available=lambda: operator_chat.module_accessible("appeal", authenticated=_is_authenticated(chat_id)) if chat_id is not None else operator_chat.module_enabled("appeal"),
+        record_event=analytics.record_event,
     )
 
 
 def _show_scripts_list(chat_id: int) -> None:
     """Compatibility wrapper for the extracted FAQ flow."""
-    faq.show_scripts_list(chat_id, _faq_dependencies())
+    faq.show_scripts_list(chat_id, _faq_dependencies(chat_id))
 
 
 def _open_script(chat_id: int, script_id: int) -> None:
     """Compatibility wrapper for opening an FAQ tree."""
-    faq.open_script(chat_id, script_id, _faq_dependencies())
+    faq.open_script(chat_id, script_id, _faq_dependencies(chat_id))
 
 
 def _show_script_node(chat_id: int) -> None:
     """Compatibility wrapper for rendering the active FAQ node."""
-    faq.show_script_node(chat_id, _faq_dependencies())
+    faq.show_script_node(chat_id, _faq_dependencies(chat_id))
 
 
 def _navigate_script_node(chat_id: int, node_id: int) -> None:
     """Compatibility wrapper for moving through the active FAQ tree."""
-    faq.navigate_script_node(chat_id, node_id, _faq_dependencies())
+    faq.navigate_script_node(chat_id, node_id, _faq_dependencies(chat_id))
 
 
 def _show_faq_scripts_page(chat_id: int, arg: str) -> None:
     token, separator, page_raw = arg.rpartition(":")
     if not separator:
         raise ValueError("invalid FAQ scripts page")
-    faq.show_scripts_page(chat_id, token, int(page_raw), _faq_dependencies())
+    faq.show_scripts_page(chat_id, token, int(page_raw), _faq_dependencies(chat_id))
 
 
 def _show_faq_node_page(chat_id: int, arg: str) -> None:
@@ -466,7 +610,7 @@ def _show_faq_node_page(chat_id: int, arg: str) -> None:
         raise ValueError("invalid FAQ node page")
     faq.show_node_page(
         chat_id, int(parts[0]), int(parts[1]), parts[2], int(parts[3]),
-        _faq_dependencies(),
+        _faq_dependencies(chat_id),
     )
 
 
@@ -476,7 +620,7 @@ def _navigate_faq_bound(chat_id: int, arg: str) -> None:
         raise ValueError("invalid FAQ action")
     faq.navigate_bound_action(
         chat_id, int(parts[0]), int(parts[1]), int(parts[2]), parts[3],
-        _faq_dependencies(),
+        _faq_dependencies(chat_id),
     )
 
 
@@ -494,18 +638,15 @@ def _ai_sensitive_values(chat_id: int) -> list[str]:
     values: list[str] = []
     user = db.get_bot_user(chat_id)
     if user:
-        values.extend([user["ls"] or "", user["fio"] or ""])
-        if user["ls"]:
-            try:
-                account = db.get_ls(user["ls"])
-            except ValueError:
-                account = None
-            if account:
-                values.extend([account["fio"] or "", account["address"] or ""])
+        values.append(user["fio"] or "")
+        for binding in db.list_account_bindings(chat_id):
+            values.extend([
+                binding["ls"] or "", binding["fio"] or "", binding["address"] or "",
+            ])
     return [value for value in values if value]
 
 
-def _ai_dependencies() -> ai_assistant.AIDependencies:
+def _ai_dependencies(chat_id: int | None = None) -> ai_assistant.AIDependencies:
     return ai_assistant.AIDependencies(
         get_settings=db.get_ai_settings,
         get_session=db.get_ai_session,
@@ -526,42 +667,47 @@ def _ai_dependencies() -> ai_assistant.AIDependencies:
         get_operation_date=db.server_local_date,
         logger=log,
         question_state=S.AI_QUESTION,
-        operator_available=operator_chat.has_active_operators,
-        appeal_available=lambda: operator_chat.module_enabled("appeal"),
+        operator_available=lambda: operator_chat.has_active_operators() and (
+            operator_chat.module_accessible("operator", authenticated=_is_authenticated(chat_id))
+            if chat_id is not None else operator_chat.module_enabled("operator")
+        ),
+        appeal_available=lambda: (
+            operator_chat.module_accessible("appeal", authenticated=_is_authenticated(chat_id))
+            if chat_id is not None else operator_chat.module_enabled("appeal")
+        ),
+        record_event=analytics.record_event,
     )
 
 
 def _start_ai(chat_id: int, faq_context: str | None = None) -> None:
-    ai_assistant.start(chat_id, _ai_dependencies(), faq_context=faq_context)
-
-
-def _start_ai_from_faq(chat_id: int, state: dict) -> None:
-    context = state.pop("ai_faq_context", None)
-    _start_ai(chat_id, context)
+    ai_assistant.start(chat_id, _ai_dependencies(chat_id), faq_context=faq_context)
 
 
 def _on_ai_question(chat_id: int, state: dict, text: str) -> None:
     del state
-    ai_assistant.ask(chat_id, text, _ai_dependencies())
+    ai_assistant.ask(chat_id, text, _ai_dependencies(chat_id))
 
 
 # ── Диалог с оператором ──────────────────────────────────────────────────────
 
 def _operator_profile(chat_id: int) -> dict | None:
+    ls = _get_saved_ls(chat_id)
     user = db.get_bot_user(chat_id)
-    if not user or not user["ls"]:
+    if not user or not ls:
         return None
-    account = db.get_ls(user["ls"])
+    account = db.get_ls(ls)
     return {
-        "ls": user["ls"],
+        "ls": ls,
         "fio": (account["fio"] if account else None) or user["fio"],
         "address": account["address"] if account else None,
     }
 
 
 def _start_operator_chat(chat_id: int) -> None:
+    state = _get_state(chat_id)
+    if state.get("state") == S.AI_QUESTION:
+        analytics.record_event("ai_transition_operator")
     if operator_chat.is_client_blocked(chat_id):
-        state = _get_state(chat_id)
         _clear_flow(state)
         send_main_menu(chat_id, "Связь с оператором временно недоступна.")
         return
@@ -570,31 +716,44 @@ def _start_operator_chat(chat_id: int) -> None:
         state = _get_state(chat_id)
         _clear_flow(state)
         rows = []
-        if operator_chat.module_enabled("appeal"):
+        if operator_chat.module_accessible(
+            "appeal", authenticated=_is_authenticated(chat_id)
+        ):
             rows.append([_cb("📝 Оформить обращение", "appeal_start")])
         rows.append([_cb("🏠 Главное меню", "main_menu")])
-        suffix = " Вы можете оформить обращение." if operator_chat.module_enabled("appeal") else ""
+        suffix = (
+            " Вы можете оформить обращение."
+            if operator_chat.module_accessible(
+                "appeal", authenticated=_is_authenticated(chat_id)
+            )
+            else ""
+        )
         send_buttons(chat_id, f"Сейчас нет доступных операторов.{suffix}", rows)
         return
-    profile = _operator_profile(chat_id)
-    if settings["require_auth"] and not profile:
+    bindings = _bound_account_numbers(chat_id)
+    if bindings is None:
+        send_main_menu(chat_id, "Не удалось проверить привязку лицевого счёта.")
+        return
+    profile = None
+    if bindings:
+        profile = _operator_profile(chat_id)
+    if bindings and not profile:
         _request_ls(chat_id, "operator")
         return
-    state = _get_state(chat_id)
     ai_session = db.get_ai_session(chat_id, create_if_missing=False)
     dialog = operator_chat.request_dialog(
         chat_id, profile=profile, faq_context=state.get("ai_faq_context") or ai_session.get("faq_context"),
-        ai_messages=ai_session.get("history", [])[-5:],
+        ai_messages=ai_session.get("history", [])[-5:], verify_account_binding=True,
     )
+    if dialog["status"] == "account_changed":
+        _cancel_revoked_account_flow(chat_id, state)
+        return
     if dialog["status"] == "unavailable":
         send_message(chat_id, "Сейчас нет доступных операторов.")
         return
     if dialog["status"] == "blocked":
         _clear_flow(state)
         send_main_menu(chat_id, "Связь с оператором временно недоступна.")
-        return
-    if dialog["status"] == "auth_required":
-        _request_ls(chat_id, "operator")
         return
     state["state"] = S.OPERATOR_CHAT
     _touch(state)
@@ -826,9 +985,8 @@ def _flush_operator_outbox(only_id: int | None = None) -> list[dict]:
 def _reading_dependencies() -> readings.ReadingDependencies:
     """Build reading dependencies from runtime patch points in this entry point."""
     return readings.ReadingDependencies(
-        get_meters=db.get_schetchiki,
-        get_last_reading=db.get_last_pokazaniya,
-        add_reading=db.add_pokazaniya,
+        get_meters=db.get_1c_meters_with_zones,
+        save_reading=db.save_meter_reading,
         get_state=_get_state,
         touch=_touch,
         reset_meter_input=_reset_meter_input,
@@ -836,7 +994,6 @@ def _reading_dependencies() -> readings.ReadingDependencies:
         get_saved_ls=_get_saved_ls,
         request_ls=_request_ls,
         parse_input=_parse_reading,
-        get_current_value=_current_reading,
         show_meter_select=_show_meter_select,
         ask_meter_value=_ask_meter_value,
         confirm_meter_reading=_confirm_meter_reading,
@@ -847,8 +1004,7 @@ def _reading_dependencies() -> readings.ReadingDependencies:
         logger=log,
         integration_enabled=ENABLE_1C_INTEGRATION,
         meter_select_state=S.METER_SELECT,
-        waiting_value1_state=S.WAITING_VALUE1,
-        waiting_value2_state=S.WAITING_VALUE2,
+        waiting_value_state=S.WAITING_VALUE,
         confirm_state=S.CONFIRM_POKAZANIYA,
     )
 
@@ -859,7 +1015,9 @@ def _start_pokazaniya(chat_id: int) -> None:
 
 def _show_meter_select(chat_id: int, ls: str) -> None:
     """Compatibility wrapper for displaying meter selection."""
-    readings.show_meter_select(chat_id, ls, _reading_dependencies())
+    account = _ensure_bound_flow_account(chat_id, "pokazaniya", selected=ls)
+    if account:
+        readings.show_meter_select(chat_id, account, _reading_dependencies())
 
 
 def _ask_meter_value(chat_id: int) -> None:
@@ -914,7 +1072,15 @@ def _appointment_dependencies() -> appointments.AppointmentDependencies:
 
 def _start_appointment_flow(chat_id: int, ls: str | None = None) -> None:
     """Compatibility wrapper for starting the extracted appointment flow."""
-    appointments.start_appointment_flow(chat_id, ls, _appointment_dependencies())
+    account = ls or _get_saved_ls(chat_id)
+    if not account:
+        _request_ls(chat_id, "appointment")
+        return
+    account = _ensure_bound_flow_account(chat_id, "appointment", selected=account)
+    if account:
+        appointments.start_appointment_flow(
+            chat_id, account, _appointment_dependencies()
+        )
 
 
 def _show_active_appointment(chat_id: int, appointment) -> None:
@@ -958,11 +1124,18 @@ def _show_appointment_confirm(chat_id: int) -> None:
 
 def _finalize_appointment(chat_id: int) -> None:
     """Compatibility wrapper for persisting an appointment."""
-    appointments.finalize_appointment(chat_id, _appointment_dependencies())
+    account = _ensure_bound_flow_account(chat_id, "appointment")
+    if account:
+        appointments.finalize_appointment(chat_id, _appointment_dependencies())
 
 
 def _cancel_own_appointment(chat_id: int, appointment_id: int) -> None:
     """Compatibility wrapper for cancelling the caller's appointment."""
+    appointment = db.get_appointment(appointment_id)
+    if appointment and not _ensure_bound_flow_account(
+        chat_id, "appointment", selected=str(appointment["ls"])
+    ):
+        return
     appointments.cancel_own_appointment(
         chat_id, appointment_id, _appointment_dependencies()
     )
@@ -1003,7 +1176,9 @@ def _receipt_flow_dependencies() -> receipts.ReceiptFlowDependencies:
 
 def _deliver_kvitanciya(chat_id: int, ls: str) -> None:
     """Compatibility wrapper for delivering a receipt and reopening the menu."""
-    receipts.deliver(chat_id, ls, _receipt_flow_dependencies())
+    account = _ensure_bound_flow_account(chat_id, "kvitanciya", selected=ls)
+    if account:
+        receipts.deliver(chat_id, account, _receipt_flow_dependencies())
 
 
 def _send_pdf(chat_id: int, ls: str) -> None:
@@ -1028,12 +1203,20 @@ def _ack_callback(callback_id: str) -> None:
 
 def _cb_confirm_appeal(chat_id: int, st: dict, arg: str) -> None:
     """Compatibility wrapper for confirming appeal closure."""
-    appeals.confirm_appeal(chat_id, st, arg, _appeal_dependencies())
+    account = _ensure_bound_flow_account(
+        chat_id, "my_appeals", selected=st.get("appeal_status_ls")
+    )
+    if account:
+        appeals.confirm_appeal(chat_id, st, arg, _appeal_dependencies())
 
 
 def _cb_reopen_appeal(chat_id: int, st: dict, arg: str) -> None:
     """Compatibility wrapper for starting appeal reopening."""
-    appeals.begin_reopen(chat_id, st, arg, _appeal_dependencies())
+    account = _ensure_bound_flow_account(
+        chat_id, "my_appeals", selected=st.get("appeal_status_ls")
+    )
+    if account:
+        appeals.begin_reopen(chat_id, st, arg, _appeal_dependencies())
 
 
 def _cb_select_meter(chat_id: int, st: dict, arg: str) -> None:
@@ -1054,6 +1237,111 @@ def _cb_operator_rate(chat_id: int, st: dict, arg: str) -> None:
     _rate_operator(chat_id, int(dialog), int(rating))
 
 
+def _cb_account_select(chat_id: int, st: dict, arg: str) -> None:
+    after = st.get("after_account_select")
+    module = _ACCOUNT_CONTINUATION_MODULES.get(after)
+    if module is None or not _module_guard(
+        chat_id, st, module, f"account_select:{arg}"
+    ):
+        st.pop("flow_ls", None)
+        st.pop("after_account_select", None)
+        return
+    try:
+        accounts_for_user = {
+            str(row["ls"]) for row in db.list_account_bindings(chat_id)
+        }
+    except sqlite3.DatabaseError:
+        st.pop("flow_ls", None)
+        st.pop("after_account_select", None)
+        send_main_menu(chat_id, "Не удалось проверить привязку лицевого счёта.")
+        return
+    if arg not in accounts_for_user:
+        st.pop("flow_ls", None)
+        st.pop("after_account_select", None)
+        send_main_menu(chat_id, "Привязка лицевого счёта больше недоступна.")
+        return
+    after = st.pop("after_account_select", None)
+    st["flow_ls"] = arg
+    st["ls"] = arg
+    action = _AFTER_LS_ACTIONS.get(after)
+    if action:
+        action(chat_id, arg)
+    else:
+        send_main_menu(chat_id)
+
+
+def _terminal_context_or_reject(chat_id: int, st: dict, arg: str) -> dict | None:
+    terminal = faq.validate_terminal_action(st, arg, menu_state=S.MENU)
+    if terminal is None:
+        send_message(chat_id, "Эта кнопка FAQ устарела.")
+    return terminal
+
+
+def _complete_terminal_transition(st: dict, terminal: dict, target: str) -> None:
+    st.pop("faq_terminal", None)
+    analytics.record_event(
+        f"faq_transition_{target}", script_id=terminal["script_id"],
+        node_id=terminal["node_id"],
+        dedupe_key=f"faq:{terminal['run_id']}:transition:{target}",
+    )
+
+
+def _cb_faq_terminal_ai(chat_id: int, st: dict, arg: str) -> None:
+    terminal = _terminal_context_or_reject(chat_id, st, arg)
+    if terminal is None:
+        return
+    _start_ai(chat_id, st.get("ai_faq_context"))
+    if st.get("state") == S.AI_QUESTION:
+        st.pop("ai_faq_context", None)
+        _complete_terminal_transition(st, terminal, "ai")
+
+
+def _cb_faq_terminal_appeal(chat_id: int, st: dict, arg: str) -> None:
+    terminal = _terminal_context_or_reject(chat_id, st, arg)
+    if terminal is None:
+        return
+    _start_appeal(chat_id)
+    if st.get("state") in {
+        S.APPEAL_CATEGORY, S.ACCOUNT_SELECT, S.AWAIT_LS, S.AWAIT_LS_1C,
+    }:
+        st.pop("ai_faq_context", None)
+        _complete_terminal_transition(st, terminal, "appeal")
+
+
+def _cb_faq_terminal_operator(chat_id: int, st: dict, arg: str) -> None:
+    terminal = _terminal_context_or_reject(chat_id, st, arg)
+    if terminal is None:
+        return
+    context = st.get("ai_faq_context")
+    _start_operator_chat(chat_id)
+    if st.get("state") in {
+        S.OPERATOR_CHAT, S.ACCOUNT_SELECT, S.AWAIT_LS, S.AWAIT_LS_1C,
+    }:
+        _complete_terminal_transition(st, terminal, "operator")
+    else:
+        # Failed availability/blocked checks clear the flow; retain the bound
+        # terminal so a later retry is still valid and no transition is logged.
+        st["state"] = S.MENU
+        st["faq_terminal"] = terminal
+        if context:
+            st["ai_faq_context"] = context
+        _touch(st)
+
+
+def _cb_faq_terminal_menu(chat_id: int, st: dict, arg: str) -> None:
+    terminal = _terminal_context_or_reject(chat_id, st, arg)
+    if terminal is None:
+        return
+    _clear_flow(st)
+    _touch(st)
+    send_main_menu(chat_id)
+    analytics.record_event(
+        "faq_exit", script_id=terminal["script_id"], node_id=terminal["node_id"],
+        metadata={"reason": "main_menu"},
+        dedupe_key=f"faq:{terminal['run_id']}:exit:main_menu",
+    )
+
+
 # Префикс payload → (обработчик, приводить ли аргумент к int)
 _CALLBACK_PREFIXES: dict[str, callable] = {
     "confirm":     _cb_confirm_appeal,
@@ -1070,6 +1358,13 @@ _CALLBACK_PREFIXES: dict[str, callable] = {
     "appt_time":   lambda chat_id, st, arg: _ask_theme(chat_id, arg),
     "appt_cancel": lambda chat_id, st, arg: _cancel_own_appointment(chat_id, int(arg)),
     "operator_rate": _cb_operator_rate,
+    "faq_terminal_ai": _cb_faq_terminal_ai,
+    "faq_terminal_appeal": _cb_faq_terminal_appeal,
+    "faq_terminal_operator": _cb_faq_terminal_operator,
+    "faq_terminal_menu": _cb_faq_terminal_menu,
+    "account_select": _cb_account_select,
+    "account_unlink": _cb_account_unlink,
+    "account_unlink_yes": _cb_account_unlink_yes,
 }
 
 
@@ -1077,6 +1372,23 @@ _CALLBACK_PREFIXES: dict[str, callable] = {
 
 def _cb_kvitanciya(chat_id: int, st: dict) -> None:
     receipts.start(chat_id, st, _receipt_flow_dependencies())
+
+
+def _reject_unbound_terminal_action(chat_id: int, st: dict) -> bool:
+    if st.get("faq_terminal"):
+        send_message(chat_id, "Эта кнопка FAQ устарела.")
+        return True
+    return False
+
+
+def _cb_appeal_start(chat_id: int, st: dict) -> None:
+    if not _reject_unbound_terminal_action(chat_id, st):
+        _start_appeal(chat_id)
+
+
+def _cb_operator_start(chat_id: int, st: dict) -> None:
+    if not _reject_unbound_terminal_action(chat_id, st):
+        _start_operator_chat(chat_id)
 
 
 def _cb_skip_theme(chat_id: int, st: dict) -> None:
@@ -1088,6 +1400,8 @@ def _cb_appt_confirm(chat_id: int, st: dict) -> None:
 
 
 def _cb_main_menu(chat_id: int, st: dict) -> None:
+    if _reject_unbound_terminal_action(chat_id, st):
+        return
     _clear_flow(st)
     _touch(st)
     send_main_menu(chat_id)
@@ -1095,7 +1409,8 @@ def _cb_main_menu(chat_id: int, st: dict) -> None:
 
 def _cb_meter_confirm(chat_id: int, st: dict) -> None:
     """Compatibility wrapper for persisting a confirmed reading."""
-    readings.confirm(chat_id, st, _reading_dependencies())
+    if _ensure_bound_flow_account(chat_id, "pokazaniya"):
+        readings.confirm(chat_id, st, _reading_dependencies())
 
 
 def _cb_meter_retry(chat_id: int, st: dict) -> None:
@@ -1105,12 +1420,18 @@ def _cb_meter_retry(chat_id: int, st: dict) -> None:
 
 def _cb_ai_new(chat_id: int, st: dict) -> None:
     del st
-    ai_assistant.new_dialog(chat_id, _ai_dependencies())
+    ai_assistant.new_dialog(chat_id, _ai_dependencies(chat_id))
 
 
 def _cb_ai_appeal(chat_id: int, st: dict) -> None:
-    del st
-    ai_assistant.create_appeal_draft(chat_id, _ai_dependencies())
+    if st.get("state") == S.AI_QUESTION:
+        analytics.record_event("ai_transition_appeal")
+    ai_assistant.create_appeal_draft(chat_id, _ai_dependencies(chat_id))
+
+
+def _cb_auth(chat_id: int, st: dict) -> None:
+    after = "__callback__" if st.get("after_auth_callback") else None
+    _start_1c_auth(chat_id, after)
 
 
 def _cb_appeal_draft_submit(chat_id: int, st: dict) -> None:
@@ -1124,17 +1445,19 @@ def _cb_appeal_draft_edit(chat_id: int, st: dict) -> None:
 
 
 _CALLBACK_STATIC: dict[str, callable] = {
-    "auth_1c":          lambda chat_id, st: _start_1c_auth(chat_id),
-    "appeal_start":      lambda chat_id, st: _start_appeal(chat_id),
+    "auth_1c":          _cb_auth,
+    "accounts_list":    lambda chat_id, st: _show_accounts(chat_id),
+    "account_add":      lambda chat_id, st: _start_1c_auth(chat_id, "accounts"),
+    "appeal_start":      _cb_appeal_start,
     "my_appeals":        lambda chat_id, st: _show_my_appeals(chat_id),
     "pokazaniya":        lambda chat_id, st: _start_pokazaniya(chat_id),
     "scripts_list":      lambda chat_id, st: _show_scripts_list(chat_id),
     "ai_start":          lambda chat_id, st: _start_ai(chat_id),
-    "ai_from_faq":       _start_ai_from_faq,
+    "ai_from_faq":       lambda chat_id, st: send_message(chat_id, "Эта кнопка FAQ устарела."),
     "ai_more":           lambda chat_id, st: _start_ai(chat_id),
     "ai_new":            _cb_ai_new,
     "ai_appeal":         _cb_ai_appeal,
-    "operator_start":    lambda chat_id, st: _start_operator_chat(chat_id),
+    "operator_start":    _cb_operator_start,
     "operator_cancel":   _cancel_operator_wait,
     "appeal_draft_submit": _cb_appeal_draft_submit,
     "appeal_draft_edit": _cb_appeal_draft_edit,
@@ -1149,29 +1472,117 @@ _CALLBACK_STATIC: dict[str, callable] = {
 }
 
 _CALLBACK_STATIC_MODULES = {
-    "auth_1c": "auth", "appeal_start": "appeal", "my_appeals": "appeal_status",
+    "auth_1c": "auth", "accounts_list": "accounts", "account_add": "accounts",
+    "appeal_start": "appeal", "my_appeals": "appeal_status",
     "pokazaniya": "readings", "meter_confirm": "readings", "meter_retry": "readings",
     "scripts_list": "faq", "ai_start": "ai", "ai_from_faq": "ai", "ai_more": "ai",
     "ai_new": "ai", "ai_appeal": "appeal", "appeal_draft_submit": "appeal",
     "appeal_draft_edit": "appeal", "kvitanciya": "receipt",
     "appointment_start": "appointment", "appt_skip_theme": "appointment",
-    "appt_confirm": "appointment",
+    "appt_confirm": "appointment", "operator_start": "operator",
 }
-_CALLBACK_STATIC_EXEMPT = {"main_menu", "cancel", "operator_start", "operator_cancel"}
+_CALLBACK_STATIC_EXEMPT = {"main_menu", "cancel", "operator_cancel"}
 _CALLBACK_PREFIX_MODULES = {
     "confirm": "appeal_status", "reopen": "appeal_status", "cat": "appeal",
     "script": "faq", "script_node": "faq", "faq_scripts_page": "faq",
     "faq_node_page": "faq", "meter": "readings",
     "faq_go": "faq",
+    "faq_terminal_ai": "ai", "faq_terminal_appeal": "appeal",
+    "faq_terminal_operator": "operator",
     "appt_branch": "appointment", "appt_date": "appointment",
     "appt_time": "appointment", "appt_cancel": "appointment",
+    "account_unlink": "accounts", "account_unlink_yes": "accounts",
 }
-_CALLBACK_PREFIX_EXEMPT = {"operator_rate"}
+_CALLBACK_PREFIX_EXEMPT = {"operator_rate", "faq_terminal_menu", "account_select"}
+
+_STATE_ACCOUNT_CONTINUATIONS = {
+    S.METER_SELECT: "pokazaniya",
+    S.WAITING_VALUE: "pokazaniya",
+    S.CONFIRM_POKAZANIYA: "pokazaniya",
+    S.APPOINTMENT_BRANCH: "appointment",
+    S.APPOINTMENT_DATE: "appointment",
+    S.APPOINTMENT_TIME: "appointment",
+    S.APPOINTMENT_THEME: "appointment",
+    S.APPOINTMENT_CONFIRM: "appointment",
+    S.REOPEN_COMMENT: "my_appeals",
+}
+
+
+def _guard_session_account(chat_id: int, state: dict) -> bool:
+    continuation = _STATE_ACCOUNT_CONTINUATIONS.get(state.get("state"))
+    if not continuation:
+        return True
+    selected = (
+        state.get("appeal_status_ls")
+        if continuation == "my_appeals"
+        else state.get("flow_ls") or state.get("ls")
+    )
+    return bool(
+        _ensure_bound_flow_account(
+            chat_id, continuation, selected=selected
+        )
+    )
+
+
+def _active_faq_source(st: dict) -> dict | None:
+    script = st.get("script")
+    if (
+        st.get("state") == S.SCRIPT_NODE and isinstance(script, dict)
+        and isinstance(script.get("id"), int) and isinstance(script.get("current"), int)
+        and isinstance(script.get("run_id"), str)
+    ):
+        return {
+            "script_id": script["id"], "node_id": script["current"],
+            "run_id": script["run_id"],
+        }
+    return None
+
+
+def _record_faq_exit_after(st: dict, source: dict | None, payload: str) -> None:
+    if source is None:
+        return
+    current = _active_faq_source(st)
+    if current and (
+        current["script_id"] == source["script_id"]
+        and current["run_id"] == source["run_id"]
+    ):
+        return
+    reason = "main_menu" if payload in {"main_menu", "cancel"} else "new_flow"
+    analytics.record_event(
+        "faq_exit", script_id=source["script_id"], node_id=source["node_id"],
+        metadata={"reason": reason},
+        dedupe_key=f"faq:{source['run_id']}:exit:{reason}",
+    )
 
 
 def _reject_disabled(chat_id: int, state: dict) -> None:
     _clear_flow(state)
     send_main_menu(chat_id, "Раздел временно недоступен.")
+
+
+def _reject_unauthenticated(chat_id: int, state: dict, payload: str) -> None:
+    state["after_auth_callback"] = payload
+    state["state"] = S.MENU
+    _touch(state)
+    send_buttons(
+        chat_id,
+        "Для использования функции необходимо авторизоваться",
+        [[_cb("🔐 Авторизоваться", "auth_1c")], [_cb("🏠 Главное меню", "main_menu")]],
+    )
+
+
+def _module_guard(chat_id: int, state: dict, module: str | None, payload: str) -> bool:
+    authenticated = _is_authenticated(chat_id)
+    if module is None or (
+        not operator_chat.module_enabled(module)
+        and not (module == "auth" and not authenticated)
+    ):
+        _reject_disabled(chat_id, state)
+        return False
+    if not operator_chat.module_accessible(module, authenticated=authenticated):
+        _reject_unauthenticated(chat_id, state, payload)
+        return False
+    return True
 
 
 def handle_callback(update: dict) -> None:
@@ -1186,6 +1597,19 @@ def handle_callback(update: dict) -> None:
     st = _get_state(chat_id)
     _touch(st)
     log.debug("callback chat_id=%s payload=%s", chat_id, payload)
+    active_script = _active_faq_source(st)
+    state_module = _STATE_MODULES.get(st.get("state"))
+    if (
+        st.get("state") in _STATE_ACCOUNT_CONTINUATIONS
+        and state_module
+        and not operator_chat.module_enabled(state_module)
+    ):
+        _reject_disabled(chat_id, st)
+        return
+    if payload not in {"main_menu", "cancel"} and not _guard_session_account(
+        chat_id, st
+    ):
+        return
 
     # Payload с аргументом: "префикс:значение"
     if ":" in payload:
@@ -1193,10 +1617,10 @@ def handle_callback(update: dict) -> None:
         handler = _CALLBACK_PREFIXES.get(prefix)
         if handler:
             module = _CALLBACK_PREFIX_MODULES.get(prefix)
-            if prefix not in _CALLBACK_PREFIX_EXEMPT and (
-                module is None or not operator_chat.module_enabled(module)
+            if prefix not in _CALLBACK_PREFIX_EXEMPT and not _module_guard(
+                chat_id, st, module, payload
             ):
-                _reject_disabled(chat_id, st)
+                _record_faq_exit_after(st, active_script, payload)
                 return
             try:
                 handler(chat_id, st, arg)
@@ -1204,18 +1628,25 @@ def handle_callback(update: dict) -> None:
                 log.warning("callback %s: некорректный аргумент '%s': %s",
                             prefix, arg, exc)
                 send_main_menu(chat_id)
+            else:
+                _record_faq_exit_after(st, active_script, payload)
             return
 
     # Статичный payload без аргумента
     handler = _CALLBACK_STATIC.get(payload)
     if handler:
         module = _CALLBACK_STATIC_MODULES.get(payload)
-        if payload not in _CALLBACK_STATIC_EXEMPT and (
-            module is None or not operator_chat.module_enabled(module)
+        if payload == "auth_1c" and _is_authenticated(chat_id):
+            # For an already-bound user this legacy payload is equivalent to
+            # "add account" and is governed by the accounts module.
+            module = "accounts"
+        if payload not in _CALLBACK_STATIC_EXEMPT and not _module_guard(
+            chat_id, st, module, payload
         ):
-            _reject_disabled(chat_id, st)
+            _record_faq_exit_after(st, active_script, payload)
             return
         handler(chat_id, st)
+        _record_faq_exit_after(st, active_script, payload)
         return
 
     log.warning("Неизвестный payload: %s  chat_id=%s", payload, chat_id)
@@ -1224,14 +1655,82 @@ def handle_callback(update: dict) -> None:
 # ── Обработчик входящих сообщений ─────────────────────────────────────────────
 
 # Действие после успешной валидации ЛС (ключ after_ls → функция)
-_AFTER_LS_ACTIONS: dict[str, callable] = {
+_RAW_AFTER_LS_ACTIONS: dict[str, callable] = {
     "my_appeals": lambda chat_id, ls: _show_my_appeals(chat_id),
     "pokazaniya": lambda chat_id, ls: _show_meter_select(chat_id, ls),
     "kvitanciya": _deliver_kvitanciya,
     "appointment": lambda chat_id, ls: _start_appointment_flow(chat_id, ls),
     "appeal":     lambda chat_id, ls: _submit_appeal(chat_id, ls),
     "operator":   lambda chat_id, ls: _start_operator_chat(chat_id),
+    "appeal_start": lambda chat_id, ls: appeals.start_appeal(chat_id, _appeal_dependencies()),
+    "accounts": lambda chat_id, ls: _show_accounts(chat_id),
+    "__callback__": lambda chat_id, ls: _resume_deferred_callback(chat_id),
 }
+
+_ACCOUNT_CONTINUATION_MODULES = {
+    "my_appeals": "appeal_status",
+    "pokazaniya": "readings",
+    "kvitanciya": "receipt",
+    "appointment": "appointment",
+    "appeal": "appeal",
+    "operator": "operator",
+    "appeal_start": "appeal",
+    "accounts": "accounts",
+    "__callback__": "auth",
+}
+
+
+def _run_after_ls_action(chat_id: int, ls: str, after: str) -> None:
+    """Recheck access at continuation time, including admin changes mid-flow."""
+    action = _RAW_AFTER_LS_ACTIONS.get(after)
+    module = _ACCOUNT_CONTINUATION_MODULES.get(after)
+    state = _get_state(chat_id)
+    if action is None or module is None:
+        send_main_menu(chat_id)
+        return
+    if after == "__callback__":
+        action(chat_id, ls)
+        return
+    if not _module_guard(chat_id, state, module, ""):
+        return
+    action(chat_id, ls)
+
+
+_AFTER_LS_ACTIONS: dict[str, callable] = {
+    key: (lambda chat_id, ls, continuation=key: _run_after_ls_action(
+        chat_id, ls, continuation
+    ))
+    for key in _RAW_AFTER_LS_ACTIONS
+}
+
+
+def _resume_deferred_callback(chat_id: int) -> None:
+    st = _get_state(chat_id)
+    payload = st.pop("after_auth_callback", None)
+    if not isinstance(payload, str):
+        send_main_menu(chat_id)
+        return
+    if ":" in payload:
+        prefix, _, arg = payload.partition(":")
+        handler = _CALLBACK_PREFIXES.get(prefix)
+        if handler:
+            module = _CALLBACK_PREFIX_MODULES.get(prefix)
+            if prefix not in _CALLBACK_PREFIX_EXEMPT and not _module_guard(
+                chat_id, st, module, payload
+            ):
+                return
+            handler(chat_id, st, arg)
+            return
+    handler = _CALLBACK_STATIC.get(payload)
+    if handler:
+        module = _CALLBACK_STATIC_MODULES.get(payload)
+        if payload not in _CALLBACK_STATIC_EXEMPT and not _module_guard(
+            chat_id, st, module, payload
+        ):
+            return
+        handler(chat_id, st)
+        return
+    send_main_menu(chat_id)
 
 
 def _auth_flow_dependencies() -> auth.AuthFlowDependencies:
@@ -1251,6 +1750,9 @@ def _auth_flow_dependencies() -> auth.AuthFlowDependencies:
         continuations=_AFTER_LS_ACTIONS,
         integration_enabled=ENABLE_1C_INTEGRATION,
         logger=log,
+        list_account_bindings=db.list_account_bindings,
+        send_buttons=send_buttons,
+        make_callback=_cb,
     )
 
 
@@ -1274,14 +1776,9 @@ def _on_appointment_theme(chat_id: int, st: dict, text: str) -> None:
     appointments.on_theme(chat_id, st, text, _appointment_dependencies())
 
 
-def _on_value1(chat_id: int, st: dict, text: str) -> None:
-    """Compatibility wrapper for T1 or single-tariff input."""
-    readings.on_value1(chat_id, st, text, _reading_dependencies())
-
-
-def _on_value2(chat_id: int, st: dict, text: str) -> None:
-    """Compatibility wrapper for T2 input."""
-    readings.on_value2(chat_id, st, text, _reading_dependencies())
+def _on_value(chat_id: int, st: dict, text: str) -> None:
+    """Compatibility wrapper for the current scale/zone value input."""
+    readings.on_value(chat_id, st, text, _reading_dependencies())
 
 
 # Состояние сессии → обработчик текстового ввода
@@ -1291,18 +1788,18 @@ _MESSAGE_HANDLERS: dict[str, callable] = {
     S.AWAIT_LS_1C:       _on_await_ls_1c,
     S.REOPEN_COMMENT:    _on_reopen_comment,
     S.APPOINTMENT_THEME: _on_appointment_theme,
-    S.WAITING_VALUE1:    _on_value1,
-    S.WAITING_VALUE2:    _on_value2,
+    S.WAITING_VALUE:     _on_value,
     S.AI_QUESTION:       _on_ai_question,
     S.OPERATOR_CHAT:     _on_operator_text,
 }
 
 _STATE_MODULES = {
     S.AWAIT_LS: "auth", S.AWAIT_LS_1C: "auth",
+    S.ACCOUNT_SELECT: "accounts",
     S.APPEAL_CATEGORY: "appeal", S.APPEAL_BODY: "appeal",
     S.REOPEN_COMMENT: "appeal_status", S.SCRIPT_LIST: "faq", S.SCRIPT_NODE: "faq",
-    S.AI_QUESTION: "ai", S.METER_SELECT: "readings", S.WAITING_VALUE1: "readings",
-    S.WAITING_VALUE2: "readings", S.CONFIRM_POKAZANIYA: "readings",
+    S.AI_QUESTION: "ai", S.METER_SELECT: "readings", S.WAITING_VALUE: "readings",
+    S.CONFIRM_POKAZANIYA: "readings",
     S.APPOINTMENT_BRANCH: "appointment", S.APPOINTMENT_DATE: "appointment",
     S.APPOINTMENT_TIME: "appointment", S.APPOINTMENT_THEME: "appointment",
     S.APPOINTMENT_CONFIRM: "appointment",
@@ -1385,20 +1882,35 @@ def handle_message(message: dict) -> None:
     st = _get_state(chat_id)
     _touch(st)
 
+    state_module = _STATE_MODULES.get(st.get("state"))
+    if (
+        st.get("state") in _STATE_ACCOUNT_CONTINUATIONS
+        and state_module
+        and not operator_chat.module_enabled(state_module)
+    ):
+        _reject_disabled(chat_id, st)
+        return
+    if not _guard_session_account(chat_id, st):
+        return
+
     state_name = st.get("state")
     module = _STATE_MODULES.get(state_name)
     if state_name in {S.AWAIT_LS, S.AWAIT_LS_1C}:
-        module = {
-            "my_appeals": "appeal_status", "pokazaniya": "readings",
-            "kvitanciya": "receipt", "appointment": "appointment", "appeal": "appeal",
-        }.get(st.get("after_ls"), module)
-        if state_name == S.AWAIT_LS_1C and not st.get("after_ls"):
-            module = "auth"
+        after_key = (
+            st.get("after_ls") if state_name == S.AWAIT_LS
+            else st.get("after_1c_auth")
+        )
+        target_module = _ACCOUNT_CONTINUATION_MODULES.get(after_key)
+        if target_module and not operator_chat.module_enabled(target_module):
+            _reject_disabled(chat_id, st)
+            return
+        # Account input itself remains available to unauthenticated users; the
+        # continuation is guarded again after the durable binding is written.
+        module = "auth"
     handler = _MESSAGE_HANDLERS.get(state_name)
-    if handler and state_name not in _STATE_EXEMPT and (
-        module is None or not operator_chat.module_enabled(module)
+    if handler and state_name not in _STATE_EXEMPT and not _module_guard(
+        chat_id, st, module, ""
     ):
-        _reject_disabled(chat_id, st)
         return
 
     if handler:

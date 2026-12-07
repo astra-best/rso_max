@@ -24,7 +24,10 @@ import os
 import re
 import sqlite3
 import unicodedata
+import uuid
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from logging.handlers import RotatingFileHandler
 from zoneinfo import ZoneInfo
 
@@ -39,6 +42,16 @@ from config import (
     LOG_MAX_BYTES,
     TICKET_PREFIX,
     TIMEZONE_OFFSET,
+)
+from rso_bot.reading_values import (
+    SAVE_METER_CHANGED,
+    SAVE_OK,
+    SAVE_TOO_LOW,
+    format_reading,
+    json_reading,
+    max_reading,
+    reading_decimal,
+    reading_error,
 )
 
 # ── Логгер модуля ─────────────────────────────────────────────────────────────
@@ -105,6 +118,17 @@ def get_conn() -> sqlite3.Connection:
     return conn
 
 
+def _iter_query(query: str, params: list, batch_size: int = 500):
+    """Stream query results while keeping the connection scoped to iteration."""
+    conn = get_conn()
+    try:
+        cursor = conn.execute(query, params)
+        while batch := cursor.fetchmany(batch_size):
+            yield from batch
+    finally:
+        conn.close()
+
+
 # ── Инициализация и миграции ──────────────────────────────────────────────────
 
 def _migrate_appeals_legacy(c: sqlite3.Cursor) -> None:
@@ -132,6 +156,139 @@ def _ensure_column(c: sqlite3.Cursor, table: str, column: str, definition: str) 
     if column not in columns:
         c.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
         log.info("Миграция: добавлена колонка %s.%s", table, column)
+
+
+def _reading_task_payload(row: Mapping, values: Sequence[Mapping], task_id: str) -> dict:
+    created = datetime.fromisoformat(row["created_at"])
+    return {
+        "TaskID": task_id,
+        "PersonalAccountID": row["personal_account_id"],
+        "RoomKeyID": row["room_key_id"],
+        "Date": created.strftime("%d.%m.%Y %H:%M:%S"),
+        "Data": [
+            {
+                "MeteringPointID": row["metering_point_id"],
+                "MeteringDeviceID": row["meter_id"],
+                "ScaleID": value["scale_id"],
+                "TariffZoneID": value["zone_id"],
+                "Value": Decimal(value["value"]),
+            }
+            for value in values
+        ],
+    }
+
+
+def _json_with_decimal_numbers(value) -> str:
+    """Serialize task JSON while keeping Decimal values as exact JSON numbers."""
+    decimals: dict[str, str] = {}
+    nonce = uuid.uuid4().hex
+
+    def replace(item):
+        if isinstance(item, Decimal):
+            marker = f"__JSON_DECIMAL_{nonce}_{len(decimals)}__"
+            decimals[marker] = format(item, "f")
+            return marker
+        if isinstance(item, dict):
+            return {key: replace(nested) for key, nested in item.items()}
+        if isinstance(item, list):
+            return [replace(nested) for nested in item]
+        return item
+
+    payload = json.dumps(replace(value), ensure_ascii=False, separators=(",", ":"))
+    for marker, number in decimals.items():
+        payload = payload.replace(json.dumps(marker), number)
+    return payload
+
+
+def _migrate_meter_reading_tasks(conn: sqlite3.Connection) -> None:
+    """Convert per-reading status rows into persisted per-account task rows."""
+    c = conn.cursor()
+    tables = {row[0] for row in c.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'"
+    )}
+    if "meter_readings" not in tables or "meter_reading_status" not in tables:
+        return
+    status_columns = {row[1] for row in c.execute("PRAGMA table_info(meter_reading_status)")}
+    if "task_id" in status_columns:
+        return
+
+    conn.commit()
+    c.execute("PRAGMA foreign_keys=OFF")
+    try:
+        c.execute("BEGIN IMMEDIATE")
+        legacy_status = c.execute(
+            "SELECT r.*, s.status, s.message, s.updated_at FROM meter_readings r "
+            "JOIN meter_reading_status s ON s.reading_id=r.id ORDER BY r.id"
+        ).fetchall()
+        values_by_reading: dict[int, list[sqlite3.Row]] = {}
+        for row in legacy_status:
+            values_by_reading[row["id"]] = c.execute(
+                "SELECT scale_id, zone_id, value FROM meter_reading_values "
+                "WHERE reading_id=? ORDER BY id", (row["id"],),
+            ).fetchall()
+
+        c.execute("DROP INDEX IF EXISTS ix_meter_reading_status_pending")
+        c.execute("""CREATE TABLE meter_readings_new (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            task_id TEXT,
+            created_at TEXT NOT NULL,
+            chat_id INTEGER,
+            ls TEXT NOT NULL,
+            personal_account_id TEXT NOT NULL,
+            room_key_id TEXT NOT NULL,
+            metering_point_id TEXT NOT NULL,
+            meter_id TEXT NOT NULL,
+            resource TEXT,
+            meter_number TEXT
+        )""")
+        c.execute(
+            "INSERT INTO meter_readings_new SELECT id, "
+            "CASE WHEN EXISTS (SELECT 1 FROM meter_reading_status s WHERE s.reading_id=meter_readings.id) "
+            "THEN task_id ELSE NULL END, created_at, chat_id, ls, personal_account_id, room_key_id, "
+            "metering_point_id, meter_id, resource, meter_number FROM meter_readings"
+        )
+        c.execute("""CREATE TABLE meter_reading_values_new (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            reading_id INTEGER NOT NULL REFERENCES meter_readings_new(id) ON DELETE CASCADE,
+            scale_id TEXT NOT NULL, scale_name TEXT, zone_id TEXT NOT NULL, zone_name TEXT,
+            value TEXT NOT NULL, UNIQUE(reading_id, scale_id, zone_id)
+        )""")
+        c.execute("INSERT INTO meter_reading_values_new SELECT * FROM meter_reading_values")
+        c.execute("""CREATE TABLE meter_reading_status_new (
+            task_id TEXT PRIMARY KEY,
+            payload_json TEXT NOT NULL,
+            status TEXT CHECK (status IS NULL OR status IN ('PENDING','SUCCESS','ERROR')),
+            message TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL
+        )""")
+        for row in legacy_status:
+            payload = _reading_task_payload(row, values_by_reading[row["id"]], row["task_id"])
+            c.execute(
+                "INSERT INTO meter_reading_status_new(task_id,payload_json,status,message,updated_at) "
+                "VALUES (?,?,?,?,?)",
+                (row["task_id"], _json_with_decimal_numbers(payload), row["status"],
+                 row["message"] or "", row["updated_at"]),
+            )
+
+        c.execute("DROP TABLE meter_reading_status")
+        c.execute("DROP TABLE meter_reading_values")
+        c.execute("DROP TABLE meter_readings")
+        c.execute("ALTER TABLE meter_readings_new RENAME TO meter_readings")
+        c.execute("ALTER TABLE meter_reading_values_new RENAME TO meter_reading_values")
+        c.execute("ALTER TABLE meter_reading_status_new RENAME TO meter_reading_status")
+        c.execute("CREATE INDEX ix_meter_readings_meter ON meter_readings(meter_id,id)")
+        c.execute("CREATE INDEX ix_meter_readings_created ON meter_readings(created_at)")
+        c.execute("CREATE INDEX ix_meter_reading_status_pending "
+                  "ON meter_reading_status(status,updated_at) WHERE status='PENDING'")
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        c.execute("PRAGMA foreign_keys=ON")
+    violations = c.execute("PRAGMA foreign_key_check").fetchall()
+    if violations:
+        raise RuntimeError("Миграция показаний нарушила внешние ключи")
 
 
 def init_db() -> None:
@@ -196,6 +353,70 @@ def init_db() -> None:
             address TEXT
         )
     """)
+    _ensure_column(c, "licschet", "one_c_id", "TEXT")
+    _ensure_column(c, "licschet", "room_key_id", "TEXT")
+    duplicate_external_id_groups = c.execute(
+        "SELECT COUNT(*) FROM ("
+        "SELECT one_c_id FROM licschet WHERE one_c_id IS NOT NULL AND one_c_id<>'' "
+        "GROUP BY one_c_id HAVING COUNT(*)>1)"
+    ).fetchone()[0]
+    if duplicate_external_id_groups:
+        log.error(
+            "Detected %s duplicate legacy PersonalAccountID groups; "
+            "preserving rows and skipping unique index",
+            duplicate_external_id_groups,
+        )
+    else:
+        c.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS uq_licschet_one_c_id "
+            "ON licschet(one_c_id) WHERE one_c_id IS NOT NULL AND one_c_id<>''"
+        )
+
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS metering_points (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            one_c_id TEXT UNIQUE NOT NULL,
+            licschet_id INTEGER NOT NULL REFERENCES licschet(id) ON DELETE CASCADE,
+            name TEXT,
+            resource_id TEXT,
+            resource_name TEXT
+        )
+    """)
+    c.execute(
+        "CREATE INDEX IF NOT EXISTS ix_metering_points_licschet "
+        "ON metering_points(licschet_id)"
+    )
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS metering_meters (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            one_c_id TEXT UNIQUE NOT NULL,
+            metering_point_id INTEGER NOT NULL REFERENCES metering_points(id) ON DELETE CASCADE,
+            meter_number TEXT,
+            differentiation_type_id TEXT,
+            meter_type TEXT
+        )
+    """)
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS metering_meter_scales (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            meter_id INTEGER NOT NULL REFERENCES metering_meters(id) ON DELETE CASCADE,
+            one_c_id TEXT NOT NULL,
+            name TEXT,
+            UNIQUE(meter_id, one_c_id)
+        )
+    """)
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS metering_tariff_zones (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            scale_id INTEGER NOT NULL REFERENCES metering_meter_scales(id) ON DELETE CASCADE,
+            one_c_id TEXT NOT NULL,
+            name TEXT,
+            UNIQUE(scale_id, one_c_id)
+        )
+    """)
+    # Последнее показание зоны из выгрузки 1С (нормализованное число, NULL — нет).
+    _ensure_column(c, "metering_tariff_zones", "reading", "TEXT")
+    c.execute("CREATE INDEX IF NOT EXISTS ix_metering_meters_point ON metering_meters(metering_point_id)")
 
     c.execute("""
         CREATE TABLE IF NOT EXISTS schetchiki (
@@ -220,6 +441,52 @@ def init_db() -> None:
         )
     """)
     _ensure_column(c, "bot_users", "authorized_1c", "INTEGER NOT NULL DEFAULT 0")
+    # ``bot_users.ls`` is retained as a backwards-compatible last-used value.
+    # Authorization is determined exclusively from this normalized relation.
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS bot_user_accounts (
+            chat_id INTEGER NOT NULL REFERENCES bot_users(chat_id) ON DELETE CASCADE,
+            ls TEXT NOT NULL REFERENCES licschet(number) ON UPDATE CASCADE ON DELETE RESTRICT,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (chat_id, ls)
+        )
+    """)
+    c.execute(
+        "CREATE INDEX IF NOT EXISTS ix_bot_user_accounts_ls "
+        "ON bot_user_accounts(ls, chat_id)"
+    )
+    c.execute(
+        "INSERT OR IGNORE INTO bot_user_accounts(chat_id,ls,created_at) "
+        "SELECT u.chat_id,u.ls,COALESCE(u.last_seen,?) FROM bot_users u "
+        "JOIN licschet l ON l.number=u.ls WHERE u.ls IS NOT NULL AND u.ls<>''",
+        (msk_now(),),
+    )
+
+    # Журнал изменений привязок чата к ЛС: сценарии «Сменился лицевой счёт»
+    # и «Изменилась почта/пароль». Записи переживают удаление привязок, чтобы
+    # администратор видел, кто, когда и почему менял доступ жителя.
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS bot_user_account_events (
+            id            INTEGER PRIMARY KEY AUTOINCREMENT,
+            chat_id       INTEGER NOT NULL,
+            event_type    TEXT NOT NULL CHECK(event_type IN
+                ('ls_replaced','ls_unlinked','auth_reset','self_unlink')),
+            reason        TEXT NOT NULL
+                CHECK(reason IN ('ls_changed','email_changed','password_changed',
+                                 'self_service')),
+            old_ls        TEXT,
+            new_ls        TEXT,
+            comment       TEXT,
+            actor_user_id INTEGER,
+            actor_name    TEXT,
+            notified      INTEGER NOT NULL DEFAULT 0,
+            created_at    TEXT NOT NULL
+        )
+    """)
+    c.execute(
+        "CREATE INDEX IF NOT EXISTS ix_bot_user_account_events_chat "
+        "ON bot_user_account_events(chat_id, id)"
+    )
 
     c.execute("""
         CREATE TABLE IF NOT EXISTS pokazaniya (
@@ -247,6 +514,68 @@ def init_db() -> None:
         WHERE chat_id=0 AND created_at='2000-01-01 00:00' AND sent_to_1c=0
           AND batch_id IS NULL
     """)
+    # pokazaniya — архив старого формата (value1/value2): бот в неё больше не
+    # пишет. Промежуточная таблица pokazaniya_values не выходила за пределы
+    # ветки разработки; колонка pokazaniya.meter_one_c_id в локальных БД
+    # остаётся неиспользуемой.
+    c.execute("DROP TABLE IF EXISTS pokazaniya_values")
+
+    # Показания сохраняются по приборам; общий TaskID назначается при формировании
+    # задачи отправки и может повторяться для нескольких приборов одного ЛС.
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS meter_readings (
+            id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+            task_id             TEXT,
+            created_at          TEXT NOT NULL,
+            chat_id             INTEGER,
+            ls                  TEXT NOT NULL,
+            personal_account_id TEXT NOT NULL,
+            room_key_id         TEXT NOT NULL,
+            metering_point_id   TEXT NOT NULL,
+            meter_id            TEXT NOT NULL,
+            resource            TEXT,
+            meter_number        TEXT
+        )
+    """)
+    # Поиск предыдущего показания идёт по прибору от новых к старым.
+    c.execute(
+        "CREATE INDEX IF NOT EXISTS ix_meter_readings_meter "
+        "ON meter_readings(meter_id, id)"
+    )
+    c.execute(
+        "CREATE INDEX IF NOT EXISTS ix_meter_readings_created "
+        "ON meter_readings(created_at)"
+    )
+    # UNIQUE(reading_id, scale_id, zone_id) одновременно служит индексом
+    # для поиска значения пары внутри конкретного показания.
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS meter_reading_values (
+            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            reading_id INTEGER NOT NULL REFERENCES meter_readings(id) ON DELETE CASCADE,
+            scale_id   TEXT NOT NULL,
+            scale_name TEXT,
+            zone_id    TEXT NOT NULL,
+            zone_name  TEXT,
+            value      TEXT NOT NULL,
+            UNIQUE (reading_id, scale_id, zone_id)
+        )
+    """)
+    # Одна строка — одна задача ЛС. JSON фиксируется до отправки; NULL status
+    # означает, что задача ещё не подтверждена ответом 1С.
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS meter_reading_status (
+            task_id     TEXT PRIMARY KEY,
+            payload_json TEXT NOT NULL,
+            status      TEXT CHECK (status IS NULL OR status IN ('PENDING','SUCCESS','ERROR')),
+            message     TEXT NOT NULL DEFAULT '',
+            updated_at  TEXT NOT NULL
+        )
+    """)
+    _migrate_meter_reading_tasks(conn)
+    c.execute(
+        "CREATE INDEX IF NOT EXISTS ix_meter_reading_status_pending "
+        "ON meter_reading_status(status,updated_at) WHERE status='PENDING'"
+    )
 
     c.execute("""
         CREATE TABLE IF NOT EXISTS sync_1c_state (
@@ -257,6 +586,7 @@ def init_db() -> None:
         )
     """)
     c.execute("INSERT OR IGNORE INTO sync_1c_state (id) VALUES (1)")
+    _ensure_column(c, "sync_1c_state", "status_cursor_id", "INTEGER NOT NULL DEFAULT 0")
 
     # Таблица comments остаётся как архивная (appeal_id → appeals_legacy).
     # Новые ответы операторов идут в appeal_responses.
@@ -301,6 +631,7 @@ def init_db() -> None:
         )
     """)
     _ensure_column(c, "appeals", "reopen_reason", "TEXT")
+    _ensure_column(c, "appeals", "source", "TEXT")
 
     # 4.2 Ответы операторов
     c.execute("""
@@ -435,10 +766,17 @@ def init_db() -> None:
             closed_at TEXT,
             closed_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
             rating INTEGER CHECK(rating BETWEEN 1 AND 5),
-            rated_at TEXT
+            rated_at TEXT,
+            first_assigned_at TEXT,
+            reassignment_pending INTEGER NOT NULL DEFAULT 0,
+            analytics_legacy INTEGER NOT NULL DEFAULT 0
         )
     """)
     _ensure_column(c, "operator_dialogs", "reassignment_pending", "INTEGER NOT NULL DEFAULT 0")
+    _ensure_column(c, "operator_dialogs", "first_assigned_at", "TEXT")
+    # Existing databases cannot reconstruct the first assignment timestamp.
+    # Keep that fact explicit: exact wait/duration analytics excludes these rows.
+    _ensure_column(c, "operator_dialogs", "analytics_legacy", "INTEGER NOT NULL DEFAULT 1")
     c.execute("""
         CREATE UNIQUE INDEX IF NOT EXISTS uq_operator_dialog_open_chat
         ON operator_dialogs(chat_id) WHERE status IN ('waiting','active')
@@ -447,6 +785,7 @@ def init_db() -> None:
         CREATE INDEX IF NOT EXISTS ix_operator_dialog_queue
         ON operator_dialogs(status, queue_seq, created_at)
     """)
+    c.execute("CREATE INDEX IF NOT EXISTS ix_operator_dialogs_created ON operator_dialogs(created_at)")
     c.execute("""
         CREATE TABLE IF NOT EXISTS operator_messages (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -524,6 +863,50 @@ def init_db() -> None:
         )
     """)
     c.execute("CREATE INDEX IF NOT EXISTS ix_operator_reports_status ON operator_client_reports(status,created_at,id)")
+    c.execute(
+        "CREATE INDEX IF NOT EXISTS ix_operator_reports_status_decided "
+        "ON operator_client_reports(status,decided_at)"
+    )
+
+    # Обезличенная продуктовая телеметрия. В metadata_json разрешены только
+    # технические типы/классы ошибок; тексты сообщений и ПДн сюда не пишутся.
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS analytics_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            event_type TEXT NOT NULL,
+            occurred_at TEXT NOT NULL,
+            script_id INTEGER,
+            node_id INTEGER,
+            dialog_id INTEGER,
+            operator_id INTEGER,
+            metadata_json TEXT NOT NULL DEFAULT '{}',
+            dedupe_key TEXT UNIQUE
+        )
+    """)
+    c.execute(
+        "CREATE INDEX IF NOT EXISTS ix_analytics_events_time_type "
+        "ON analytics_events(occurred_at,event_type)"
+    )
+    c.execute(
+        "CREATE INDEX IF NOT EXISTS ix_analytics_events_script "
+        "ON analytics_events(script_id,node_id,occurred_at)"
+    )
+    c.execute(
+        "CREATE INDEX IF NOT EXISTS ix_analytics_events_dialog "
+        "ON analytics_events(dialog_id,event_type,occurred_at)"
+    )
+    # Preserve the current owner of pre-analytics dialogs as a durable baseline.
+    # The synthetic event records participation only; it deliberately does not
+    # invent an exact first-assignment time.
+    c.execute(
+        """INSERT OR IGNORE INTO analytics_events
+           (event_type,occurred_at,dialog_id,operator_id,metadata_json,dedupe_key)
+           SELECT 'operator_assigned',COALESCE(d.assigned_at,d.created_at),d.id,d.operator_id,
+                  '{"source":"legacy_baseline"}',
+                  'operator:' || d.id || ':assigned:legacy'
+           FROM operator_dialogs d
+           WHERE d.analytics_legacy=1 AND d.operator_id IS NOT NULL"""
+    )
     c.execute("""
         CREATE TABLE IF NOT EXISTS operator_chat_blocks (
             chat_id INTEGER PRIMARY KEY,
@@ -536,19 +919,33 @@ def init_db() -> None:
     """)
 
     # Центральные feature flags главного меню. Данные модулей не удаляются.
+    module_columns = {
+        row[1] for row in c.execute("PRAGMA table_info(module_settings)").fetchall()
+    }
     c.execute("""
         CREATE TABLE IF NOT EXISTS module_settings (
             module_key TEXT PRIMARY KEY,
-            enabled INTEGER NOT NULL DEFAULT 1
+            enabled INTEGER NOT NULL DEFAULT 1,
+            allow_unauthenticated INTEGER NOT NULL DEFAULT 0
         )
     """)
-    for module_key in (
-        "auth", "appeal", "appeal_status", "readings", "faq", "ai",
-        "receipt", "appointment",
-    ):
+    added_public_flag = bool(module_columns) and "allow_unauthenticated" not in module_columns
+    _ensure_column(c, "module_settings", "allow_unauthenticated", "INTEGER NOT NULL DEFAULT 0")
+    module_defaults = {
+        "auth": True, "appeal": False, "appeal_status": False,
+        "readings": False, "faq": True, "ai": False, "receipt": False,
+        "appointment": False, "operator": True, "accounts": False,
+    }
+    for module_key, allow_unauthenticated in module_defaults.items():
         c.execute(
-            "INSERT OR IGNORE INTO module_settings (module_key, enabled) VALUES (?, 1)",
-            (module_key,),
+            "INSERT OR IGNORE INTO module_settings "
+            "(module_key, enabled, allow_unauthenticated) VALUES (?, 1, ?)",
+            (module_key, int(allow_unauthenticated)),
+        )
+    if added_public_flag:
+        c.executemany(
+            "UPDATE module_settings SET allow_unauthenticated=? WHERE module_key=?",
+            [(int(value), key) for key, value in module_defaults.items()],
         )
     # TODO Этап 10 (табличный редактор скриптов): при сохранении рёбер
     # добавить валидацию на отсутствие циклов в графе (DFS/топологическая сортировка).
@@ -709,6 +1106,8 @@ def init_db() -> None:
         CREATE INDEX IF NOT EXISTS idx_appeals_created_at
         ON appeals(created_at)
     """)
+    c.execute("CREATE INDEX IF NOT EXISTS ix_appeals_chat_category_created ON appeals(chat_id,category,created_at)")
+    c.execute("CREATE INDEX IF NOT EXISTS ix_appeals_ls_category_created ON appeals(ls,category,created_at)")
     c.execute("""
         CREATE INDEX IF NOT EXISTS idx_appeal_responses_appeal
         ON appeal_responses(appeal_id)
@@ -794,6 +1193,7 @@ def create_appeal(
     chat_id: int | None = None,
     file_path: str | None = None,
     priority: str = "normal",
+    source: str | None = None,
 ) -> str:
     """
     Создаёт обращение, возвращает ticket_no.
@@ -806,10 +1206,13 @@ def create_appeal(
     c.execute(
         """
         INSERT INTO appeals
-            (ticket_no, ls, channel, category, priority, body, chat_id, file_path, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            (ticket_no, ls, channel, category, priority, body, chat_id, file_path, created_at, source)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
-        (ticket_no, ls, channel, category, priority, body, chat_id, file_path, msk_now()),
+        (
+            ticket_no, ls, channel, category, priority, body, chat_id,
+            file_path, msk_now(), source if source in {"bot", "operator", "ai"} else None,
+        ),
     )
     conn.commit()
     conn.close()
@@ -834,18 +1237,14 @@ def get_appeal_by_id(appeal_id: int) -> sqlite3.Row | None:
     return row
 
 
-def list_appeals(
+def _appeals_query(
     status: str | None = None,
     category: str | None = None,
     priority: str | None = None,
     date_from: str | None = None,
     date_to: str | None = None,
     ls: str | None = None,
-) -> list[sqlite3.Row]:
-    """
-    Список обращений с фильтрами для операторского портала.
-    Все параметры опциональны.
-    """
+) -> tuple[str, list]:
     query = "SELECT * FROM appeals WHERE 1=1"
     params: list = []
     if status:
@@ -861,17 +1260,49 @@ def list_appeals(
         query += " AND created_at >= ?"
         params.append(date_from)
     if date_to:
-        query += " AND created_at <= ?"
-        params.append(date_to)
+        try:
+            next_day = (datetime.fromisoformat(date_to).date() + timedelta(days=1)).isoformat()
+        except (ValueError, OverflowError):
+            query += " AND created_at <= ?"
+            params.append(date_to)
+        else:
+            query += " AND created_at < ?"
+            params.append(next_day)
     if ls:
         query += " AND ls = ?"
         params.append(ls)
     query += " ORDER BY created_at DESC"
+    return query, params
+
+
+def list_appeals(
+    status: str | None = None,
+    category: str | None = None,
+    priority: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    ls: str | None = None,
+) -> list[sqlite3.Row]:
+    """Список обращений с фильтрами для операторского портала."""
+    query, params = _appeals_query(status, category, priority, date_from, date_to, ls)
 
     conn = get_conn()
     rows = conn.execute(query, params).fetchall()
     conn.close()
     return rows
+
+
+def iter_appeals(
+    status: str | None = None,
+    category: str | None = None,
+    priority: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    ls: str | None = None,
+):
+    """Stream every matching appeal without loading the result set into memory."""
+    query, params = _appeals_query(status, category, priority, date_from, date_to, ls)
+    yield from _iter_query(query, params)
 
 
 def update_appeal_status(
@@ -1232,6 +1663,11 @@ def add_pokazaniya(
         conn.close()
 
 
+def reading_value_label(scale_name: str | None, zone_name: str | None) -> str:
+    """Подпись пары «Шкала, Зона»; пустые названия из 1С заменяются общими."""
+    return f"{scale_name or 'Шкала'}, {zone_name or 'Зона'}"
+
+
 def get_pokazaniya() -> list[sqlite3.Row]:
     conn = get_conn()
     rows = conn.execute("SELECT * FROM pokazaniya ORDER BY id DESC").fetchall()
@@ -1249,36 +1685,420 @@ def get_last_pokazaniya(ls: str, meter_number: str) -> sqlite3.Row | None:
     return row
 
 
-def get_pokazaniya_with_prev() -> list[dict]:
-    """
-    Показания с предыдущими значениями и разницей (для таблицы в портале).
-    Использует оконные функции LAG — один запрос вместо N+1.
-    """
-    conn = get_conn()
-    rows = conn.execute("""
-        SELECT *,
-               LAG(value1) OVER (PARTITION BY ls, meter_number ORDER BY id) AS prev_value1,
-               LAG(value2) OVER (PARTITION BY ls, meter_number ORDER BY id) AS prev_value2
-        FROM pokazaniya
-        ORDER BY id DESC
-    """).fetchall()
-    conn.close()
+# ── Показания по приборам 1С ──────────────────────────────────────────────────
+#
+# meter_readings — одна строка на подтверждённое показание прибора;
+# meter_reading_values — значения пар «шкала, тарифная зона»;
+# meter_reading_status — сохранённый JSON одной задачи ЛС и её статус.
 
-    result = []
-    for r in rows:
-        r = dict(r)
-        try:
-            r["diff1"] = round(float(r["value1"]) - float(r["prev_value1"]), 2) \
-                if r["prev_value1"] is not None else None
-        except (TypeError, ValueError):
-            r["diff1"] = None
-        try:
-            r["diff2"] = round(float(r["value2"]) - float(r["prev_value2"]), 2) \
-                if r["value2"] is not None and r["prev_value2"] is not None else None
-        except (TypeError, ValueError):
-            r["diff2"] = None
-        result.append(r)
+_METER_READING_STATUS_LABELS = {
+    None: "Не отправлено",
+    "PENDING": "В обработке",
+    "SUCCESS": "Принято",
+    "ERROR": "Ошибка",
+}
+
+
+def _local_now_seconds() -> str:
+    """Текущее время в настроенном часовом поясе ('YYYY-MM-DD HH:MM:SS')."""
+    tz = timezone(timedelta(hours=TIMEZONE_OFFSET))
+    return datetime.now(tz).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _meter_pairs_conn(conn: sqlite3.Connection, meter_pk: int) -> list[sqlite3.Row]:
+    """Пары «шкала, зона» прибора в порядке импорта вместе с показанием 1С."""
+    return conn.execute(
+        "SELECT s.one_c_id AS scale_id, s.name AS scale_name, "
+        "z.one_c_id AS zone_id, z.name AS zone_name, z.reading "
+        "FROM metering_meter_scales s "
+        "JOIN metering_tariff_zones z ON z.scale_id=s.id "
+        "WHERE s.meter_id=? ORDER BY s.id, z.id",
+        (meter_pk,),
+    ).fetchall()
+
+
+def _latest_own_value_conn(
+    conn: sqlite3.Connection, meter_id: str, scale_id: str, zone_id: str
+) -> str | None:
+    """Значение пары из последнего (по id) показания прибора, кроме отклонённых 1С.
+
+    Индекс ix_meter_readings_meter(meter_id, id) задаёт обход показаний
+    прибора от новых к старым, UNIQUE(reading_id, scale_id, zone_id) —
+    поиск значения пары в каждом из них.
+    """
+    row = conn.execute(
+        "SELECT v.value FROM meter_readings r "
+        "JOIN meter_reading_values v "
+        "ON v.reading_id=r.id AND v.scale_id=? AND v.zone_id=? "
+        "LEFT JOIN meter_reading_status st ON st.task_id=r.task_id "
+        "WHERE r.meter_id=? AND (st.status IS NULL OR st.status<>'ERROR') "
+        "ORDER BY r.id DESC LIMIT 1",
+        (scale_id, zone_id, meter_id),
+    ).fetchone()
+    return row["value"] if row else None
+
+
+def _previous_values_conn(
+    conn: sqlite3.Connection, meter_id: str, pairs: Sequence[Mapping]
+) -> dict[tuple[str, str], str | None]:
+    """Предыдущее показание каждой пары: максимум из нашего и из выгрузки 1С."""
+    return {
+        (pair["scale_id"], pair["zone_id"]): max_reading(
+            pair["reading"],
+            _latest_own_value_conn(conn, meter_id, pair["scale_id"], pair["zone_id"]),
+        )
+        for pair in pairs
+    }
+
+
+def get_1c_meters_with_zones(ls: str) -> list[dict]:
+    """
+    Приборы учёта ЛС из выгрузки 1С с парами «шкала, тарифная зона» для бота.
+
+    Порядок — порядок импорта: приборы по metering_meters.id, внутри прибора
+    все зоны первой шкалы, затем следующей (metering_meter_scales.id,
+    metering_tariff_zones.id). Приборы без единой пары не возвращаются:
+    вводить по ним нечего. Счётчики из schetchiki сюда не входят.
+    У каждой пары previous — предыдущее показание (или None).
+    """
+    try:
+        number = normalize_lschet_number(ls)
+    except ValueError:
+        return []
+    conn = get_conn()
+    try:
+        meter_rows = conn.execute(
+            "SELECT m.id AS meter_pk, m.one_c_id AS meter_one_c_id, "
+            "p.resource_name AS resource_type, m.meter_number, m.meter_type "
+            "FROM licschet l "
+            "JOIN metering_points p ON p.licschet_id=l.id "
+            "JOIN metering_meters m ON m.metering_point_id=p.id "
+            "WHERE l.number=? ORDER BY m.id",
+            (number,),
+        ).fetchall()
+        meters = []
+        for row in meter_rows:
+            pairs = _meter_pairs_conn(conn, row["meter_pk"])
+            if not pairs:
+                continue
+            previous = _previous_values_conn(conn, row["meter_one_c_id"], pairs)
+            meters.append({
+                "meter_one_c_id": row["meter_one_c_id"],
+                "resource_type": row["resource_type"],
+                "meter_number": row["meter_number"],
+                "meter_type": row["meter_type"],
+                "zones": [
+                    {
+                        "scale_one_c_id": pair["scale_id"],
+                        "scale_name": pair["scale_name"],
+                        "zone_one_c_id": pair["zone_id"],
+                        "zone_name": pair["zone_name"],
+                        "label": reading_value_label(pair["scale_name"], pair["zone_name"]),
+                        "previous": previous[(pair["scale_id"], pair["zone_id"])],
+                    }
+                    for pair in pairs
+                ],
+            })
+        return meters
+    finally:
+        conn.close()
+
+
+def save_meter_reading(
+    chat_id: int,
+    ls: str,
+    meter_id: str,
+    values: Sequence[Mapping],
+) -> dict:
+    """
+    Сохраняет подтверждённое показание прибора одной транзакцией.
+
+    values — элементы с ключами scale_id, zone_id, value (нормализованная
+    строка) в порядке ввода. Под BEGIN IMMEDIATE заново проверяется, что
+    прибор по-прежнему относится к точке учёта выбранного ЛС и набор пар
+    «шкала, зона» совпадает с введённым, а затем — что ни одно значение не
+    меньше предыдущего. GUID ЛС, помещения, точки учёта и названия берутся
+    из этого чтения, а не из сессии бота.
+
+    Возвращает {"status": SAVE_OK, "reading_id"},
+    {"status": SAVE_METER_CHANGED} или {"status": SAVE_TOO_LOW, "scale_id",
+    "zone_id", "previous_value", "previous"}; в двух последних случаях
+    ничего не записывается.
+    """
+    try:
+        number = normalize_lschet_number(ls)
+    except ValueError:
+        return {"status": SAVE_METER_CHANGED}
+    entered = []
+    for item in values:
+        value = reading_decimal(item.get("value"))
+        if value is None or reading_error(value) is not None:
+            raise ValueError("Некорректное значение показания")
+        entered.append((item["scale_id"], item["zone_id"], value))
+
+    conn = get_conn()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        meter = conn.execute(
+            "SELECT l.one_c_id AS personal_account_id, l.room_key_id, "
+            "p.one_c_id AS metering_point_id, p.resource_name, "
+            "m.id AS meter_pk, m.meter_number "
+            "FROM licschet l "
+            "JOIN metering_points p ON p.licschet_id=l.id "
+            "JOIN metering_meters m ON m.metering_point_id=p.id "
+            "WHERE l.number=? AND m.one_c_id=?",
+            (number, meter_id),
+        ).fetchone()
+        pairs = _meter_pairs_conn(conn, meter["meter_pk"]) if meter else []
+        current = {(pair["scale_id"], pair["zone_id"]): pair for pair in pairs}
+        keys = [(scale_id, zone_id) for scale_id, zone_id, _ in entered]
+        if (
+            meter is None
+            or not meter["personal_account_id"]
+            or not keys
+            or len(set(keys)) != len(keys)
+            or set(keys) != set(current)
+        ):
+            conn.rollback()
+            return {"status": SAVE_METER_CHANGED}
+
+        previous = _previous_values_conn(conn, meter_id, pairs)
+        for scale_id, zone_id, value in entered:
+            previous_value = reading_decimal(previous[(scale_id, zone_id)])
+            if previous_value is not None and value < previous_value:
+                conn.rollback()
+                return {
+                    "status": SAVE_TOO_LOW,
+                    "scale_id": scale_id,
+                    "zone_id": zone_id,
+                    "previous_value": format_reading(previous_value),
+                    "previous": previous,
+                }
+
+        cursor = conn.execute(
+            "INSERT INTO meter_readings (created_at, chat_id, ls, "
+            "personal_account_id, room_key_id, metering_point_id, meter_id, "
+            "resource, meter_number) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                _local_now_seconds(), chat_id, number,
+                meter["personal_account_id"],
+                meter["room_key_id"] or _EMPTY_1C_GUID,
+                meter["metering_point_id"], meter_id,
+                meter["resource_name"], meter["meter_number"],
+            ),
+        )
+        reading_id = cursor.lastrowid
+        conn.executemany(
+            "INSERT INTO meter_reading_values "
+            "(reading_id, scale_id, scale_name, zone_id, zone_name, value) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    reading_id, scale_id, current[(scale_id, zone_id)]["scale_name"],
+                    zone_id, current[(scale_id, zone_id)]["zone_name"],
+                    format_reading(value),
+                )
+                for scale_id, zone_id, value in entered
+            ],
+        )
+        conn.commit()
+        return {"status": SAVE_OK, "task_id": None, "reading_id": reading_id}
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def _values_by_reading(
+    conn: sqlite3.Connection, reading_ids: Sequence[int]
+) -> dict[int, list[sqlite3.Row]]:
+    """Значения показаний по id; диапазон вместо IN — без лимита параметров."""
+    result: dict[int, list[sqlite3.Row]] = {reading_id: [] for reading_id in reading_ids}
+    if not reading_ids:
+        return result
+    rows = conn.execute(
+        "SELECT * FROM meter_reading_values WHERE reading_id BETWEEN ? AND ? "
+        "ORDER BY reading_id, id",
+        (min(reading_ids), max(reading_ids)),
+    ).fetchall()
+    for row in rows:
+        if row["reading_id"] in result:
+            result[row["reading_id"]].append(row)
     return result
+
+
+def list_meter_readings(limit: int = 1000) -> list[dict]:
+    """Последние показания с значениями и статусом 1С (для портала)."""
+    conn = get_conn()
+    try:
+        rows = conn.execute(
+            "SELECT r.*, st.status, st.message FROM meter_readings r "
+            "LEFT JOIN meter_reading_status st ON st.task_id=r.task_id "
+            "ORDER BY r.id DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+        values = _values_by_reading(conn, [row["id"] for row in rows])
+    finally:
+        conn.close()
+    result = []
+    for row in rows:
+        item = dict(row)
+        item["value_lines"] = [
+            f"{reading_value_label(value['scale_name'], value['zone_name'])}: "
+            f"{value['value']}"
+            for value in values[row["id"]]
+        ]
+        item["status_label"] = _METER_READING_STATUS_LABELS.get(
+            row["status"], row["status"]
+        )
+        result.append(item)
+    return result
+
+
+def get_unsent_meter_reading_tasks(limit: int) -> list[dict]:
+    """Return persisted unsent task payloads, creating one task per LS if needed."""
+    conn = get_conn()
+    try:
+        bounded_limit = max(0, min(int(limit), 100))
+        if not bounded_limit:
+            return []
+        conn.execute("BEGIN IMMEDIATE")
+        groups = conn.execute(
+            "SELECT ls, MIN(id) AS first_id FROM meter_readings WHERE task_id IS NULL "
+            "GROUP BY ls ORDER BY first_id LIMIT ?", (bounded_limit,),
+        ).fetchall()
+        for group in groups:
+            rows = conn.execute(
+                "SELECT * FROM meter_readings WHERE ls=? AND task_id IS NULL ORDER BY id",
+                (group["ls"],),
+            ).fetchall()
+            values = _values_by_reading(conn, [row["id"] for row in rows])
+            task_id = str(uuid.uuid4())
+            first = rows[0]
+            created = datetime.fromisoformat(first["created_at"])
+            data = []
+            for row in rows:
+                for value in values[row["id"]]:
+                    number = Decimal(value["value"])
+                    wire_value = int(number) if number == number.to_integral_value() else number
+                    data.append({
+                        "MeteringPointID": row["metering_point_id"],
+                        "MeteringDeviceID": row["meter_id"],
+                        "ScaleID": value["scale_id"],
+                        "TariffZoneID": value["zone_id"],
+                        "Value": wire_value,
+                    })
+            payload = {
+                "TaskID": task_id,
+                "PersonalAccountID": first["personal_account_id"],
+                "RoomKeyID": first["room_key_id"],
+                "Date": created.strftime("%d.%m.%Y %H:%M:%S"),
+                "Data": data,
+            }
+            conn.execute(
+                "INSERT INTO meter_reading_status(task_id,payload_json,status,message,updated_at) "
+                "VALUES (?,?,NULL,'',?)",
+                (task_id, _json_with_decimal_numbers(payload), _local_now_seconds()),
+            )
+            conn.executemany(
+                "UPDATE meter_readings SET task_id=? WHERE id=? AND task_id IS NULL",
+                [(task_id, row["id"]) for row in rows],
+            )
+        conn.commit()
+        rows = conn.execute(
+            "SELECT payload_json FROM meter_reading_status WHERE status IS NULL "
+            "ORDER BY rowid LIMIT ?", (bounded_limit,),
+        ).fetchall()
+        return [json.loads(row["payload_json"], parse_float=Decimal) for row in rows]
+    finally:
+        conn.close()
+
+
+def mark_meter_readings_pending(task_ids: list[str]) -> None:
+    """Record 1C acceptance by changing the persisted task status to PENDING."""
+    if not task_ids:
+        return
+    conn = get_conn()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        for task_id in task_ids:
+            row = conn.execute(
+                "SELECT task_id FROM meter_reading_status WHERE task_id=?", (task_id,)
+            ).fetchone()
+            if row is None:
+                raise ValueError("Unknown 1C task")
+            conn.execute(
+                "UPDATE meter_reading_status SET status='PENDING',message='',updated_at=? "
+                "WHERE task_id=? AND status IS NULL", (_local_now_seconds(), task_id),
+            )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def get_pending_meter_reading_task_ids(limit: int) -> list[str]:
+    conn = get_conn()
+    try:
+        bounded_limit = max(0, min(int(limit), 100))
+        if not bounded_limit:
+            return []
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("INSERT OR IGNORE INTO sync_1c_state (id) VALUES (1)")
+        cursor = conn.execute(
+            "SELECT status_cursor_id FROM sync_1c_state WHERE id=1"
+        ).fetchone()[0]
+        rows = conn.execute(
+            "SELECT rowid,task_id FROM meter_reading_status "
+            "WHERE status='PENDING' AND rowid>? ORDER BY rowid LIMIT ?",
+            (cursor, bounded_limit),
+        ).fetchall()
+        if len(rows) < bounded_limit:
+            rows += conn.execute(
+                "SELECT rowid,task_id FROM meter_reading_status "
+                "WHERE status='PENDING' AND rowid<=? ORDER BY rowid LIMIT ?",
+                (cursor, bounded_limit - len(rows)),
+            ).fetchall()
+        if rows:
+            conn.execute(
+                "UPDATE sync_1c_state SET status_cursor_id=? WHERE id=1",
+                (rows[-1]["rowid"],),
+            )
+        conn.commit()
+        return [row["task_id"] for row in rows]
+    finally:
+        conn.close()
+
+
+def apply_meter_reading_task_statuses(statuses: list[dict]) -> None:
+    """Apply a complete status response without reviving terminal tasks."""
+    conn = get_conn()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        for item in statuses:
+            task_id, status, message = item.get("TaskID"), item.get("Status"), item.get("Message", "")
+            if not isinstance(task_id, str) or not task_id or status not in {"PENDING", "SUCCESS", "ERROR"}:
+                raise ValueError("Invalid 1C task status")
+            if not isinstance(message, str) or (status != "ERROR" and message):
+                raise ValueError("Invalid 1C task status message")
+            row = conn.execute(
+                "SELECT status FROM meter_reading_status WHERE task_id=?", (task_id,),
+            ).fetchone()
+            if row is None or row["status"] != "PENDING":
+                raise ValueError("Unknown or non-pending 1C task")
+            conn.execute(
+                "UPDATE meter_reading_status SET status=?,message=?,updated_at=? WHERE task_id=?",
+                (status, message, _local_now_seconds(), task_id),
+            )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 _CUSTOMER_READING_SQL = "NOT (chat_id IS 0 AND created_at IS '2000-01-01 00:00')"
@@ -1634,8 +2454,8 @@ def list_lschet(
     *,
     limit: int = 50,
     offset: int = 0,
-) -> list[sqlite3.Row]:
-    """Return one bounded page of accounts for the administrative directory."""
+) -> list[dict[str, object]]:
+    """Return one bounded page of accounts with their linked MAX user IDs."""
     if limit < 1 or limit > 100:
         raise ValueError("Размер страницы должен быть от 1 до 100")
     if offset < 0:
@@ -1644,17 +2464,462 @@ def list_lschet(
     conn = get_conn()
     try:
         if not params:
-            return conn.execute(
+            rows = conn.execute(
                 "SELECT id, number, fio, address FROM licschet "
                 "ORDER BY number LIMIT ? OFFSET ?",
                 (limit, offset),
             ).fetchall()
-        return conn.execute(
-            "SELECT id, number, fio, address FROM licschet WHERE "
-            "number LIKE ? ESCAPE '\\' OR fio LIKE ? ESCAPE '\\' "
-            "OR address LIKE ? ESCAPE '\\' ORDER BY number LIMIT ? OFFSET ?",
-            (*params, limit, offset),
+        else:
+            rows = conn.execute(
+                "SELECT id, number, fio, address FROM licschet WHERE "
+                "number LIKE ? ESCAPE '\\' OR fio LIKE ? ESCAPE '\\' "
+                "OR address LIKE ? ESCAPE '\\' ORDER BY number LIMIT ? OFFSET ?",
+                (*params, limit, offset),
+            ).fetchall()
+
+        accounts = [dict(row) for row in rows]
+        if not accounts:
+            return []
+
+        numbers = [str(account["number"]) for account in accounts]
+        placeholders = ",".join("?" for _ in numbers)
+        bindings = conn.execute(
+            f"SELECT ls, chat_id FROM bot_user_accounts WHERE ls IN ({placeholders}) "
+            "ORDER BY ls, chat_id",
+            numbers,
         ).fetchall()
+        max_ids_by_account: dict[str, list[str]] = {}
+        for binding in bindings:
+            max_ids_by_account.setdefault(str(binding["ls"]), []).append(
+                str(binding["chat_id"])
+            )
+        for account in accounts:
+            ids = max_ids_by_account.get(str(account["number"]), [])
+            account["max_ids"] = ", ".join(ids)
+            account["bindings"] = ids
+        return accounts
+    finally:
+        conn.close()
+
+
+def list_account_bindings(chat_id: int) -> list[sqlite3.Row]:
+    """Return all durable account bindings for one MAX user in stable order."""
+    conn = get_conn()
+    try:
+        return conn.execute(
+            "SELECT a.ls,l.fio,l.address,a.created_at FROM bot_user_accounts a "
+            "JOIN licschet l ON l.number=a.ls WHERE a.chat_id=? ORDER BY a.ls",
+            (chat_id,),
+        ).fetchall()
+    finally:
+        conn.close()
+
+
+def bind_bot_user_account(chat_id: int, ls: str) -> None:
+    """Add one idempotent MAX-to-account relation; both parents must exist."""
+    conn = get_conn()
+    try:
+        conn.execute(
+            "INSERT OR IGNORE INTO bot_user_accounts(chat_id,ls,created_at) VALUES(?,?,?)",
+            (chat_id, ls, msk_now()),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def unlink_bot_user_account(chat_id: int, ls: str) -> bool:
+    """Remove one relation while preserving the bot user and all history."""
+    conn = get_conn()
+    try:
+        cursor = conn.execute(
+            "DELETE FROM bot_user_accounts WHERE chat_id=? AND ls=?", (chat_id, ls)
+        )
+        replacement = conn.execute(
+            "SELECT ls FROM bot_user_accounts WHERE chat_id=? ORDER BY created_at,ls LIMIT 1",
+            (chat_id,),
+        ).fetchone()
+        conn.execute(
+            "UPDATE bot_users SET ls=?, authorized_1c=? WHERE chat_id=?",
+            (replacement["ls"] if replacement else None, 1 if replacement else 0, chat_id),
+        )
+        if cursor.rowcount:
+            _close_operator_dialog_for_account_change(conn, chat_id)
+        conn.commit()
+        return cursor.rowcount > 0
+    finally:
+        conn.close()
+
+
+# ── Сценарии «Сменился ЛС» и «Изменилась почта/пароль» ───────────────────────
+
+ACCOUNT_EVENT_REASONS = {
+    "ls_changed": "Сменился лицевой счёт",
+    "email_changed": "Изменилась почта",
+    "password_changed": "Изменился пароль",
+    "self_service": "Действие жителя",
+}
+_ADMIN_RESET_REASONS = ("ls_changed", "email_changed", "password_changed")
+ACCOUNT_EVENT_TYPES = {
+    "ls_replaced": "ЛС заменён администратором",
+    "ls_unlinked": "ЛС отвязан администратором",
+    "auth_reset": "Авторизация сброшена",
+    "self_unlink": "Житель отвязал ЛС в боте",
+}
+_ACCOUNT_EVENT_COMMENT_MAX = 500
+_RESIDENT_SEARCH_MAX = 100
+
+_NOTICE_MENU = [[{"type": "callback", "text": "🏠 Главное меню", "payload": "main_menu"}]]
+_NOTICE_REPLACED = (
+    "ℹ️ Лицевой счёт {old_ls}, привязанный к этому чату, заменён на {new_ls}.\n"
+    "Если вы не обращались с такой просьбой, свяжитесь с контактным центром."
+)
+_NOTICE_UNLINKED = (
+    "ℹ️ Лицевой счёт {old_ls} отвязан от этого чата: лицевой счёт изменился.\n"
+    "Добавить новый номер можно в разделе «Мои лицевые счета» или через «Авторизоваться»."
+)
+_NOTICE_RESET = {
+    "ls_changed": (
+        "ℹ️ Привязки лицевых счетов к этому чату сняты: лицевой счёт изменился.\n"
+        "Чтобы продолжить, авторизуйтесь заново с новым номером."
+    ),
+    "email_changed": (
+        "🔐 Привязки лицевых счетов к этому чату сняты, потому что изменилась "
+        "контактная почта.\nДля продолжения авторизуйтесь заново."
+    ),
+    "password_changed": (
+        "🔐 Привязки лицевых счетов к этому чату сняты, потому что изменился "
+        "пароль от личного кабинета.\nДля продолжения авторизуйтесь заново."
+    ),
+}
+
+
+def _normalize_account_event_comment(comment: str | None) -> str | None:
+    normalized = unicodedata.normalize("NFC", (comment or "").strip())
+    if not normalized:
+        return None
+    if len(normalized) > _ACCOUNT_EVENT_COMMENT_MAX:
+        raise ValueError(
+            f"Комментарий не должен превышать {_ACCOUNT_EVENT_COMMENT_MAX} символов"
+        )
+    # Control/surrogate characters only: format characters (ZWJ etc.) are
+    # legitimate parts of emoji and must not be rejected.
+    if any(unicodedata.category(char) in {"Cc", "Cs"} for char in normalized):
+        raise ValueError("Комментарий содержит недопустимые символы")
+    return normalized
+
+
+def _residents_filter(query: str | None) -> tuple[str, tuple[str, ...]]:
+    normalized = (query or "").strip()[:_RESIDENT_SEARCH_MAX]
+    if not normalized:
+        return "", ()
+    escaped = normalized.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    pattern = f"%{escaped}%"
+    clause = (
+        " WHERE CAST(b.chat_id AS TEXT) LIKE ? ESCAPE '\\' OR EXISTS ("
+        "SELECT 1 FROM bot_user_accounts a JOIN licschet l ON l.number=a.ls "
+        "WHERE a.chat_id=b.chat_id AND (a.ls LIKE ? ESCAPE '\\' "
+        "OR l.fio LIKE ? ESCAPE '\\' OR l.address LIKE ? ESCAPE '\\'))"
+    )
+    return clause, (pattern,) * 4
+
+
+def count_residents(query: str | None = None) -> int:
+    """Count MAX users matching chat id or any bound account's directory data."""
+    clause, params = _residents_filter(query)
+    conn = get_conn()
+    try:
+        return int(conn.execute(
+            "SELECT COUNT(*) FROM bot_users b" + clause, params
+        ).fetchone()[0])
+    finally:
+        conn.close()
+
+
+def list_residents(
+    query: str | None = None, *, limit: int = 50, offset: int = 0,
+) -> list[dict]:
+    """Return one page of MAX users with all of their durable account bindings."""
+    if limit < 1 or limit > 100:
+        raise ValueError("Размер страницы должен быть от 1 до 100")
+    if offset < 0:
+        raise ValueError("Смещение не может быть отрицательным")
+    clause, params = _residents_filter(query)
+    conn = get_conn()
+    try:
+        users = [dict(row) for row in conn.execute(
+            "SELECT b.chat_id, b.last_seen FROM bot_users b" + clause
+            + " ORDER BY b.last_seen IS NULL, b.last_seen DESC, b.chat_id "
+            "LIMIT ? OFFSET ?",
+            (*params, limit, offset),
+        ).fetchall()]
+        if not users:
+            return users
+        ids = [user["chat_id"] for user in users]
+        placeholders = ",".join("?" for _ in ids)
+        bindings: dict[int, list[dict]] = {}
+        for row in conn.execute(
+            "SELECT a.chat_id, a.ls, l.fio, l.address FROM bot_user_accounts a "
+            f"JOIN licschet l ON l.number=a.ls WHERE a.chat_id IN ({placeholders}) "
+            "ORDER BY a.chat_id, a.ls",
+            ids,
+        ).fetchall():
+            bindings.setdefault(row["chat_id"], []).append(dict(row))
+        for user in users:
+            user["accounts"] = bindings.get(user["chat_id"], [])
+        return users
+    finally:
+        conn.close()
+
+
+def list_bot_user_account_events(chat_id: int, limit: int = 50) -> list[sqlite3.Row]:
+    conn = get_conn()
+    try:
+        return conn.execute(
+            "SELECT * FROM bot_user_account_events WHERE chat_id=? "
+            "ORDER BY id DESC LIMIT ?",
+            (chat_id, limit),
+        ).fetchall()
+    finally:
+        conn.close()
+
+
+def _insert_account_event(
+    conn: sqlite3.Connection, *, chat_id: int, event_type: str, reason: str,
+    old_ls: str | None, new_ls: str | None, comment: str | None,
+    actor_user_id: int | None, actor_name: str | None, notified: bool,
+) -> int:
+    cursor = conn.execute(
+        "INSERT INTO bot_user_account_events "
+        "(chat_id, event_type, reason, old_ls, new_ls, comment, actor_user_id, "
+        "actor_name, notified, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+        (
+            chat_id, event_type, reason, old_ls, new_ls, comment, actor_user_id,
+            actor_name, int(notified), msk_now(),
+        ),
+    )
+    return int(cursor.lastrowid)
+
+
+def _enqueue_account_notice(
+    conn: sqlite3.Connection, *, event_id: int, chat_id: int, text: str,
+) -> None:
+    """Queue a bot message through the durable outbox drained by bot.py."""
+    conn.execute(
+        "INSERT OR IGNORE INTO operator_outbox "
+        "(event_key, dialog_id, chat_id, message_id, kind, body, buttons_json, "
+        "status, created_at) VALUES (?, NULL, ?, NULL, 'buttons', ?, ?, 'pending', ?)",
+        (
+            f"account_event:{event_id}", chat_id, text,
+            json.dumps(_NOTICE_MENU, ensure_ascii=False),
+            datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        ),
+    )
+
+
+def _bound_accounts_locked(conn: sqlite3.Connection, chat_id: int) -> list[str]:
+    conn.execute("BEGIN IMMEDIATE")
+    if conn.execute(
+        "SELECT 1 FROM bot_users WHERE chat_id=?", (chat_id,)
+    ).fetchone() is None:
+        raise ValueError("Житель не найден")
+    return [
+        str(row["ls"]) for row in conn.execute(
+            "SELECT ls FROM bot_user_accounts WHERE chat_id=? ORDER BY ls", (chat_id,)
+        ).fetchall()
+    ]
+
+
+def _sync_last_used_ls(conn: sqlite3.Connection, chat_id: int) -> None:
+    """Keep the compatibility column consistent with the durable relation."""
+    current = conn.execute(
+        "SELECT b.ls FROM bot_users b JOIN bot_user_accounts a "
+        "ON a.chat_id=b.chat_id AND a.ls=b.ls WHERE b.chat_id=?",
+        (chat_id,),
+    ).fetchone()
+    if current is not None:
+        return
+    replacement = conn.execute(
+        "SELECT ls FROM bot_user_accounts WHERE chat_id=? ORDER BY created_at, ls LIMIT 1",
+        (chat_id,),
+    ).fetchone()
+    conn.execute(
+        "UPDATE bot_users SET ls=?, fio=NULL, authorized_1c=? WHERE chat_id=?",
+        (replacement["ls"] if replacement else None, 1 if replacement else 0, chat_id),
+    )
+
+
+def _close_operator_dialog_for_account_change(
+    conn: sqlite3.Connection, chat_id: int, actor_user_id: int | None = None,
+) -> None:
+    from rso_bot import operator_chat
+
+    operator_chat.close_for_account_change(conn, chat_id, actor_user_id=actor_user_id)
+
+
+def admin_replace_bot_user_account(
+    chat_id: int, old_ls: str, new_ls: str, *, actor_user_id: int | None,
+    actor_name: str | None, comment: str | None = None, notify: bool = True,
+) -> dict:
+    """«Сменился лицевой счёт»: swap one binding for a directory account.
+
+    The administrator has confirmed the resident's identity, so the new account
+    is usable immediately and the resident does not repeat the login.
+    """
+    normalized_new = normalize_lschet_number(new_ls)
+    old = (old_ls or "").strip()
+    normalized_comment = _normalize_account_event_comment(comment)
+    conn = get_conn()
+    try:
+        bound = _bound_accounts_locked(conn, chat_id)
+        if old not in bound:
+            raise ValueError("Этот лицевой счёт уже не привязан к жителю")
+        if normalized_new == old:
+            raise ValueError("Новый лицевой счёт совпадает с текущим")
+        if normalized_new in bound:
+            raise ValueError("Новый лицевой счёт уже привязан к жителю — просто отвяжите старый")
+        if conn.execute(
+            "SELECT 1 FROM licschet WHERE number=?", (normalized_new,)
+        ).fetchone() is None:
+            raise ValueError("Лицевой счёт не найден в справочнике")
+        conn.execute(
+            "DELETE FROM bot_user_accounts WHERE chat_id=? AND ls=?", (chat_id, old)
+        )
+        conn.execute(
+            "INSERT INTO bot_user_accounts(chat_id, ls, created_at) VALUES (?,?,?)",
+            (chat_id, normalized_new, msk_now()),
+        )
+        conn.execute(
+            "UPDATE bot_users SET ls=?, fio=NULL, authorized_1c=1 "
+            "WHERE chat_id=? AND (ls=? OR ls IS NULL OR ls='')",
+            (normalized_new, chat_id, old),
+        )
+        _sync_last_used_ls(conn, chat_id)
+        _close_operator_dialog_for_account_change(conn, chat_id, actor_user_id)
+        event_id = _insert_account_event(
+            conn, chat_id=chat_id, event_type="ls_replaced", reason="ls_changed",
+            old_ls=old, new_ls=normalized_new, comment=normalized_comment,
+            actor_user_id=actor_user_id, actor_name=actor_name, notified=notify,
+        )
+        if notify:
+            _enqueue_account_notice(
+                conn, event_id=event_id, chat_id=chat_id,
+                text=_NOTICE_REPLACED.format(old_ls=old, new_ls=normalized_new),
+            )
+        conn.commit()
+        return {"event_id": event_id, "old_ls": old, "new_ls": normalized_new}
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def admin_unlink_bot_user_account(
+    chat_id: int, ls: str, *, actor_user_id: int | None, actor_name: str | None,
+    comment: str | None = None, notify: bool = True,
+) -> dict:
+    """«Сменился лицевой счёт»: drop one binding; the resident adds the new one."""
+    target = (ls or "").strip()
+    normalized_comment = _normalize_account_event_comment(comment)
+    conn = get_conn()
+    try:
+        bound = _bound_accounts_locked(conn, chat_id)
+        if target not in bound:
+            raise ValueError("Этот лицевой счёт уже не привязан к жителю")
+        conn.execute(
+            "DELETE FROM bot_user_accounts WHERE chat_id=? AND ls=?", (chat_id, target)
+        )
+        _sync_last_used_ls(conn, chat_id)
+        _close_operator_dialog_for_account_change(conn, chat_id, actor_user_id)
+        event_id = _insert_account_event(
+            conn, chat_id=chat_id, event_type="ls_unlinked", reason="ls_changed",
+            old_ls=target, new_ls=None, comment=normalized_comment,
+            actor_user_id=actor_user_id, actor_name=actor_name, notified=notify,
+        )
+        if notify:
+            _enqueue_account_notice(
+                conn, event_id=event_id, chat_id=chat_id,
+                text=_NOTICE_UNLINKED.format(old_ls=target),
+            )
+        conn.commit()
+        return {"event_id": event_id, "old_ls": target}
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def admin_reset_bot_user_auth(
+    chat_id: int, reason: str, *, actor_user_id: int | None,
+    actor_name: str | None, comment: str | None = None, notify: bool = True,
+) -> dict:
+    """«Изменилась почта/пароль»: revoke every binding of the chat.
+
+    Appeals, readings and other history stay; every account-dependent action
+    asks the resident to authorize again.
+    """
+    if reason not in _ADMIN_RESET_REASONS:
+        raise ValueError("Укажите причину сброса авторизации")
+    normalized_comment = _normalize_account_event_comment(comment)
+    conn = get_conn()
+    try:
+        bound = _bound_accounts_locked(conn, chat_id)
+        if not bound:
+            raise ValueError("У жителя нет привязанных лицевых счетов")
+        conn.execute("DELETE FROM bot_user_accounts WHERE chat_id=?", (chat_id,))
+        conn.execute(
+            "UPDATE bot_users SET ls=NULL, fio=NULL, authorized_1c=0 WHERE chat_id=?",
+            (chat_id,),
+        )
+        _close_operator_dialog_for_account_change(conn, chat_id, actor_user_id)
+        event_id = _insert_account_event(
+            conn, chat_id=chat_id, event_type="auth_reset", reason=reason,
+            old_ls=", ".join(bound), new_ls=None, comment=normalized_comment,
+            actor_user_id=actor_user_id, actor_name=actor_name, notified=notify,
+        )
+        if notify:
+            _enqueue_account_notice(
+                conn, event_id=event_id, chat_id=chat_id, text=_NOTICE_RESET[reason],
+            )
+        conn.commit()
+        return {"event_id": event_id, "old_ls": bound}
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def self_unlink_bot_user_account(chat_id: int, ls: str) -> bool:
+    """The resident removes one of their own bindings from the bot (logged)."""
+    target = (ls or "").strip()
+    conn = get_conn()
+    try:
+        try:
+            bound = _bound_accounts_locked(conn, chat_id)
+        except ValueError:  # unknown MAX user: nothing of theirs to unlink
+            conn.rollback()
+            return False
+        if target not in bound:
+            conn.rollback()
+            return False
+        conn.execute(
+            "DELETE FROM bot_user_accounts WHERE chat_id=? AND ls=?", (chat_id, target)
+        )
+        _sync_last_used_ls(conn, chat_id)
+        _close_operator_dialog_for_account_change(conn, chat_id)
+        _insert_account_event(
+            conn, chat_id=chat_id, event_type="self_unlink", reason="self_service",
+            old_ls=target, new_ls=None, comment=None, actor_user_id=None,
+            actor_name=None, notified=False,
+        )
+        conn.commit()
+        return True
+    except Exception:
+        conn.rollback()
+        raise
     finally:
         conn.close()
 
@@ -1708,10 +2973,488 @@ def get_ls(number: str) -> sqlite3.Row | None:
 
 
 def get_schetchiki(ls: str) -> list[sqlite3.Row]:
+    """Счётчики ЛС: приборы из выгрузки 1С, затем старые из schetchiki.
+
+    meter_type у приборов 1С — название типа дифференциации из выгрузки.
+    """
     conn = get_conn()
-    rows = conn.execute("SELECT * FROM schetchiki WHERE ls=?", (ls,)).fetchall()
-    conn.close()
-    return rows
+    try:
+        account = conn.execute(
+            "SELECT id FROM licschet WHERE number=?", (normalize_lschet_number(ls),)
+        ).fetchone()
+        imported = []
+        if account:
+            imported = conn.execute(
+                "SELECT p.resource_name AS resource_type, m.meter_number, "
+                "m.meter_type, '0' AS initial1, '0' AS initial2 "
+                "FROM metering_points p "
+                "JOIN metering_meters m ON m.metering_point_id=p.id "
+                "WHERE p.licschet_id=? ORDER BY m.id",
+                (account["id"],),
+            ).fetchall()
+        legacy = conn.execute(
+            "SELECT * FROM schetchiki WHERE ls=? ORDER BY id", (ls,)
+        ).fetchall()
+        imported_numbers = {row["meter_number"] for row in imported}
+        return list(imported) + [
+            row for row in legacy if row["meter_number"] not in imported_numbers
+        ]
+    finally:
+        conn.close()
+
+
+_EMPTY_1C_GUID = "00000000-0000-0000-0000-000000000000"
+_GUID_RE = re.compile(r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}")
+_ONE_C_LOG_VALUE_MAX_LENGTH = 80
+
+
+def _is_guid(value) -> bool:
+    """True, если значение — строка в формате GUID (в том числе пустая ссылка 1С)."""
+    return isinstance(value, str) and _GUID_RE.fullmatch(value) is not None
+
+
+def _json_id(value, label: str) -> tuple[str | None, str | None]:
+    """Проверить ID элемента выгрузки 1С: ``(id, None)`` или ``(None, причина пропуска)``.
+
+    ID обязан быть GUID (``_is_guid``) ровно в том виде, как пришёл из 1С:
+    пробелы по краям не обрезаются. Принятый ID возвращается в нижнем
+    регистре, поэтому один GUID в разном регистре — одна и та же сущность.
+    None, пустая или пробельная строка и пустая ссылка 1С (``_EMPTY_1C_GUID``)
+    — «отсутствует <label>»; любое другое значение не в формате GUID —
+    «некорректный тип/формат ID <label>».
+    Некорректное значение не возвращается, поэтому не может попасть в лог.
+    """
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None, f"отсутствует {label}"
+    if not _is_guid(value):
+        return None, f"некорректный тип/формат ID {label}"
+    value = value.lower()
+    if value == _EMPTY_1C_GUID:
+        return None, f"отсутствует {label}"
+    return value, None
+
+
+def _lower_guid(value: str | None) -> str | None:
+    """Ссылочное поле выгрузки: GUID — в нижнем регистре, прочее — как пришло."""
+    return value.lower() if _is_guid(value) else value
+
+
+def _json_text_fields(source: dict, *labels: str) -> tuple[dict, str | None]:
+    """Return optional text fields or the skip reason for the first non-string one."""
+    values = {}
+    for label in labels:
+        value = source.get(label)
+        if value is not None and not isinstance(value, str):
+            return {}, f"некорректный тип поля {label}"
+        values[label] = value
+    return values, None
+
+
+def _json_zone_reading(zone: dict, path: str, number: str) -> str | None:
+    """Показание тарифной зоны из поля Reading: нормализованная строка или None.
+
+    Отсутствующее поле и null — «показания нет» без предупреждения. Любое
+    другое значение, кроме неотрицательного числа JSON в пределах ограничений
+    ввода показаний, записывается как None с предупреждением; зона при этом
+    не пропускается, а само значение в журнал не попадает.
+    """
+    raw = zone.get("Reading")
+    if raw is None:
+        return None
+    reading = json_reading(raw)
+    if reading is None:
+        log.warning(
+            "Импорт JSON 1С: %s: некорректное значение Reading, показание не записано; "
+            "ЛС=%r",
+            path, number,
+        )
+    return reading
+
+
+def _load_1c_json(payload: str | bytes) -> list:
+    """Parse the upload; only an unreadable file rejects the whole import."""
+    try:
+        if isinstance(payload, bytes):
+            payload = payload.decode("utf-8-sig")
+        # Дробные числа и NaN/Infinity — Decimal: Reading хранится точно,
+        # без округления через float. Для остальных полей ожидаются строки,
+        # массивы и объекты, поэтому число любого вида отклоняется как раньше.
+        records = json.loads(
+            payload.lstrip("\ufeff"), parse_float=Decimal, parse_constant=Decimal
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("Файл должен содержать JSON в кодировке UTF-8") from exc
+    if not isinstance(records, list):
+        raise ValueError("Корневое значение JSON должно быть массивом")
+    return records
+
+
+class _OneCJsonSkips:
+    """Counts skipped JSON elements and logs each one without file content."""
+
+    def __init__(self) -> None:
+        self.count = 0
+
+    def skip(self, path: str, reason: str, **ids) -> None:
+        self.count += 1
+        # repr() экранирует переводы строк и управляющие символы из выгрузки.
+        details = ", ".join(
+            f"{key}={str(value)[:_ONE_C_LOG_VALUE_MAX_LENGTH]!r}"
+            for key, value in ids.items() if value
+        )
+        log.warning(
+            "Импорт JSON 1С: пропущен элемент %s: %s%s",
+            path, reason, f" ({details})" if details else "",
+        )
+
+
+def _json_list(value, path: str, label: str, skips: _OneCJsonSkips, **ids) -> list:
+    """Return a nested array; a missing key means empty, a non-array is skipped."""
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        skips.skip(path, f"{label} должно быть массивом", **ids)
+        return []
+    return value
+
+
+# Идентичные ЛС пропускаются, возможно нужно будет изменить
+def _duplicate_1c_account_numbers(records: list) -> set[str]:
+    """Return normalized ЛС numbers occurring more than once in the file."""
+    counts: dict[str, int] = {}
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        raw_number = record.get("PersonalAccount")
+        if not isinstance(raw_number, str):
+            continue
+        try:
+            number = normalize_lschet_number(raw_number)
+        except ValueError:
+            continue
+        counts[number] = counts.get(number, 0) + 1
+    return {number for number, count in counts.items() if count > 1}
+
+
+def _prepare_1c_json(records: list, account_conflicts=None) -> tuple[list[dict], int]:
+    """Validate parsed 1C records, skipping bad elements with their subtree.
+
+    ``account_conflicts(one_c_id, number)`` reports a PersonalAccountID that
+    the database already binds to another account number. ФИО и адрес в
+    выгрузке 1С отсутствуют и не читаются.
+    """
+    skips = _OneCJsonSkips()
+    prepared = []
+    duplicate_numbers = _duplicate_1c_account_numbers(records)
+    seen_account_ids = set()
+    seen_point_ids = set()
+    seen_meter_ids = set()
+    for index, record in enumerate(records):
+        path = f"[{index}]"
+        if not isinstance(record, dict):
+            skips.skip(path, "лицевой счёт должен быть объектом")
+            continue
+        raw_number = record.get("PersonalAccount")
+        account_id, account_id_error = _json_id(
+            record.get("PersonalAccountID"), "PersonalAccountID"
+        )
+        if raw_number is not None and not isinstance(raw_number, str):
+            skips.skip(
+                path, "некорректный тип поля PersonalAccount",
+                PersonalAccountID=account_id,
+            )
+            continue
+        if raw_number is None or not raw_number.strip():
+            skips.skip(path, "пустой номер ЛС", PersonalAccountID=account_id)
+            continue
+        try:
+            number = normalize_lschet_number(raw_number)
+        except ValueError:
+            skips.skip(
+                path, "некорректный номер ЛС",
+                ЛС=raw_number, PersonalAccountID=account_id,
+            )
+            continue
+        if number in duplicate_numbers:
+            skips.skip(
+                path, "номер ЛС повторяется в выгрузке, пропущены все вхождения",
+                ЛС=number, PersonalAccountID=account_id,
+            )
+            continue
+        if account_id_error:
+            skips.skip(path, account_id_error, ЛС=number)
+            continue
+        if account_id in seen_account_ids:
+            skips.skip(
+                path, "повтор PersonalAccountID в выгрузке",
+                ЛС=number, PersonalAccountID=account_id,
+            )
+            continue
+        if account_conflicts and account_conflicts(account_id, number):
+            skips.skip(
+                path, "PersonalAccountID уже закреплён за другим лицевым счётом",
+                ЛС=number, PersonalAccountID=account_id,
+            )
+            continue
+        # Ключ помещения нужен только для обмена с 1С; у нескольких ЛС он может совпадать.
+        # Сохраняется любой GUID (в нижнем регистре), включая пустую ссылку 1С;
+        # всё остальное — пустая ссылка.
+        room_key_id = record.get("RoomKeyID")
+        if _is_guid(room_key_id):
+            room_key_id = room_key_id.lower()
+        else:
+            if room_key_id is not None:
+                log.warning(
+                    "Импорт JSON 1С: %s: RoomKeyID не в формате GUID, записана пустая ссылка; "
+                    "ЛС=%r",
+                    path, number,
+                )
+            room_key_id = _EMPTY_1C_GUID
+        seen_account_ids.add(account_id)
+        item = {
+            "number": number,
+            "one_c_id": account_id,
+            "room_key_id": room_key_id,
+            "points": [],
+        }
+        account_ids = {"ЛС": number, "PersonalAccountID": account_id}
+        points = _json_list(
+            record.get("MeteringPoints"), f"{path}.MeteringPoints",
+            "MeteringPoints", skips, **account_ids,
+        )
+        for point_index, point in enumerate(points):
+            point_path = f"{path}.MeteringPoints[{point_index}]"
+            if not isinstance(point, dict):
+                skips.skip(point_path, "точка учёта должна быть объектом", **account_ids)
+                continue
+            point_id, error = _json_id(point.get("MeteringPointID"), "MeteringPointID")
+            if error:
+                skips.skip(point_path, error, **account_ids)
+                continue
+            if point_id in seen_point_ids:
+                # Точка учёта принадлежит ровно одному ЛС: первое вхождение побеждает.
+                skips.skip(
+                    point_path, "повтор MeteringPointID в выгрузке",
+                    MeteringPointID=point_id, **account_ids,
+                )
+                continue
+            point_ids = {**account_ids, "MeteringPointID": point_id}
+            point_fields, error = _json_text_fields(
+                point, "MeteringPoint", "ResourceID", "Resource"
+            )
+            if error:
+                skips.skip(point_path, error, **point_ids)
+                continue
+            seen_point_ids.add(point_id)
+            point_item = {
+                "one_c_id": point_id,
+                "name": point_fields["MeteringPoint"],
+                "resource_id": _lower_guid(point_fields["ResourceID"]),
+                "resource_name": point_fields["Resource"],
+                "meters": [],
+            }
+            meters = _json_list(
+                point.get("Meters"), f"{point_path}.Meters", "Meters", skips, **point_ids
+            )
+            for meter_index, meter in enumerate(meters):
+                meter_path = f"{point_path}.Meters[{meter_index}]"
+                if not isinstance(meter, dict):
+                    skips.skip(meter_path, "прибор учёта должен быть объектом", **point_ids)
+                    continue
+                meter_id, error = _json_id(meter.get("MeterID"), "MeterID")
+                if error:
+                    skips.skip(meter_path, error, **point_ids)
+                    continue
+                if meter_id in seen_meter_ids:
+                    skips.skip(
+                        meter_path, "повтор MeterID в выгрузке",
+                        MeterID=meter_id, **point_ids,
+                    )
+                    continue
+                meter_ids = {**point_ids, "MeterID": meter_id}
+                raw_meter_number = meter.get("MeterNumber")
+                if raw_meter_number is not None and not isinstance(raw_meter_number, str):
+                    skips.skip(meter_path, "некорректный тип поля MeterNumber", **meter_ids)
+                    continue
+                meter_number = (raw_meter_number or "").strip()
+                if not meter_number:
+                    skips.skip(meter_path, "отсутствует MeterNumber", **meter_ids)
+                    continue
+                meter_fields, error = _json_text_fields(
+                    meter, "DifferentiationTypeID", "DifferentiationType"
+                )
+                if error:
+                    skips.skip(meter_path, error, **meter_ids)
+                    continue
+                seen_meter_ids.add(meter_id)
+                scales = _json_list(
+                    meter.get("Scales"), f"{meter_path}.Scales", "Scales", skips, **meter_ids
+                )
+                scale_items = []
+                seen_scale_ids = set()
+                for scale_index, scale in enumerate(scales):
+                    scale_path = f"{meter_path}.Scales[{scale_index}]"
+                    if not isinstance(scale, dict):
+                        skips.skip(scale_path, "шкала должна быть объектом", **meter_ids)
+                        continue
+                    scale_id, error = _json_id(scale.get("ScaleID"), "ScaleID")
+                    if error:
+                        skips.skip(scale_path, error, **meter_ids)
+                        continue
+                    if scale_id in seen_scale_ids:
+                        skips.skip(
+                            scale_path, "повтор ScaleID у прибора",
+                            ScaleID=scale_id, **meter_ids,
+                        )
+                        continue
+                    scale_ids = {**meter_ids, "ScaleID": scale_id}
+                    scale_fields, error = _json_text_fields(scale, "Scale")
+                    if error:
+                        skips.skip(scale_path, error, **scale_ids)
+                        continue
+                    seen_scale_ids.add(scale_id)
+                    zones = _json_list(
+                        scale.get("TariffZones"), f"{scale_path}.TariffZones",
+                        "TariffZones", skips, **scale_ids,
+                    )
+                    zone_items = []
+                    seen_zone_ids = set()
+                    for zone_index, zone in enumerate(zones):
+                        zone_path = f"{scale_path}.TariffZones[{zone_index}]"
+                        if not isinstance(zone, dict):
+                            skips.skip(zone_path, "тарифная зона должна быть объектом", **scale_ids)
+                            continue
+                        zone_id, error = _json_id(zone.get("TariffZoneID"), "TariffZoneID")
+                        if error:
+                            skips.skip(zone_path, error, **scale_ids)
+                            continue
+                        if zone_id in seen_zone_ids:
+                            skips.skip(
+                                zone_path, "повтор TariffZoneID в шкале",
+                                TariffZoneID=zone_id, **scale_ids,
+                            )
+                            continue
+                        zone_fields, error = _json_text_fields(zone, "TariffZone")
+                        if error:
+                            skips.skip(zone_path, error, TariffZoneID=zone_id, **scale_ids)
+                            continue
+                        seen_zone_ids.add(zone_id)
+                        zone_items.append({
+                            "one_c_id": zone_id,
+                            "name": zone_fields["TariffZone"],
+                            "reading": _json_zone_reading(zone, zone_path, number),
+                        })
+                    scale_items.append({
+                        "one_c_id": scale_id,
+                        "name": scale_fields["Scale"],
+                        "zones": zone_items,
+                    })
+                point_item["meters"].append({
+                    "one_c_id": meter_id,
+                    "meter_number": meter_number,
+                    "differentiation_type_id": _lower_guid(
+                        meter_fields["DifferentiationTypeID"]
+                    ),
+                    "meter_type": meter_fields["DifferentiationType"],
+                    "scales": scale_items,
+                })
+            item["points"].append(point_item)
+        prepared.append(item)
+    return prepared, skips.count
+
+
+def import_from_1c_json(payload: str | bytes) -> dict[str, int]:
+    """Atomically upsert nested 1C data, skipping and logging invalid elements.
+
+    Only an unreadable file (not UTF-8, invalid JSON, non-array root) is
+    rejected as a whole; any unexpected error rolls the transaction back.
+    """
+    records = _load_1c_json(payload)
+    conn = get_conn()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+
+        def account_conflicts(one_c_id: str, number: str) -> bool:
+            return conn.execute(
+                "SELECT 1 FROM licschet WHERE one_c_id=? AND number<>? LIMIT 1",
+                (one_c_id, number),
+            ).fetchone() is not None
+
+        prepared, skipped = _prepare_1c_json(records, account_conflicts)
+        summary = {
+            "accounts_imported": len(prepared),
+            "points_imported": 0,
+            "meters_imported": 0,
+            "scales_imported": 0,
+            "zones_imported": 0,
+            "skipped": skipped,
+        }
+        for account in prepared:
+            conn.execute(
+                # ФИО и адрес не приходят из 1С: существующие значения не трогаем.
+                "INSERT INTO licschet(number,one_c_id,room_key_id) VALUES(?,?,?) "
+                "ON CONFLICT(number) DO UPDATE SET one_c_id=excluded.one_c_id, "
+                "room_key_id=excluded.room_key_id",
+                (account["number"], account["one_c_id"], account["room_key_id"]),
+            )
+            account_row = conn.execute(
+                "SELECT id FROM licschet WHERE number=?", (account["number"],)
+            ).fetchone()
+            for point in account["points"]:
+                # 1С может перенести точку учёта на другой ЛС при повторной выгрузке.
+                conn.execute(
+                    "INSERT INTO metering_points(one_c_id,licschet_id,name,resource_id,resource_name) "
+                    "VALUES(?,?,?,?,?) ON CONFLICT(one_c_id) DO UPDATE SET "
+                    "licschet_id=excluded.licschet_id,name=excluded.name,"
+                    "resource_id=excluded.resource_id,resource_name=excluded.resource_name",
+                    (point["one_c_id"], account_row["id"], point["name"],
+                     point["resource_id"], point["resource_name"]),
+                )
+                point_row = conn.execute(
+                    "SELECT id FROM metering_points WHERE one_c_id=?", (point["one_c_id"],)
+                ).fetchone()
+                summary["points_imported"] += 1
+                for meter in point["meters"]:
+                    conn.execute(
+                        "INSERT INTO metering_meters(one_c_id,metering_point_id,meter_number,differentiation_type_id,meter_type) "
+                        "VALUES(?,?,?,?,?) ON CONFLICT(one_c_id) DO UPDATE SET "
+                        "metering_point_id=excluded.metering_point_id,meter_number=excluded.meter_number,"
+                        "differentiation_type_id=excluded.differentiation_type_id,meter_type=excluded.meter_type",
+                        (meter["one_c_id"], point_row["id"], meter["meter_number"], meter["differentiation_type_id"], meter["meter_type"]),
+                    )
+                    meter_row = conn.execute(
+                        "SELECT id FROM metering_meters WHERE one_c_id=?", (meter["one_c_id"],)
+                    ).fetchone()
+                    summary["meters_imported"] += 1
+                    for scale in meter["scales"]:
+                        conn.execute(
+                            "INSERT INTO metering_meter_scales(meter_id,one_c_id,name) VALUES(?,?,?) "
+                            "ON CONFLICT(meter_id,one_c_id) DO UPDATE SET name=excluded.name",
+                            (meter_row["id"], scale["one_c_id"], scale["name"]),
+                        )
+                        scale_row = conn.execute(
+                            "SELECT id FROM metering_meter_scales WHERE meter_id=? AND one_c_id=?",
+                            (meter_row["id"], scale["one_c_id"]),
+                        ).fetchone()
+                        summary["scales_imported"] += 1
+                        for zone in scale["zones"]:
+                            conn.execute(
+                                "INSERT INTO metering_tariff_zones(scale_id,one_c_id,name,reading) "
+                                "VALUES(?,?,?,?) ON CONFLICT(scale_id,one_c_id) DO UPDATE SET "
+                                "name=excluded.name,reading=excluded.reading",
+                                (scale_row["id"], zone["one_c_id"], zone["name"], zone["reading"]),
+                            )
+                            summary["zones_imported"] += 1
+        conn.commit()
+        if skipped:
+            log.warning("Импорт JSON 1С: всего пропущено элементов %d", skipped)
+        log.info("Импорт JSON 1С завершён: %s", summary)
+        return summary
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 def _validate_1c_meter(meter: dict) -> None:
@@ -1909,7 +3652,9 @@ def import_from_excel(filepath: str = "Данные_по_ЛС.xlsx") -> None:
         conn.execute("BEGIN IMMEDIATE")
         if has_accounts_sheet:
             conn.executemany(
-                "INSERT OR REPLACE INTO licschet (number, fio, address) VALUES (?, ?, ?)",
+                "INSERT INTO licschet (number, fio, address) VALUES (?, ?, ?) "
+                "ON CONFLICT(number) DO UPDATE SET "
+                "fio=excluded.fio, address=excluded.address",
                 accounts,
             )
 
@@ -2207,6 +3952,12 @@ def upsert_bot_user(
                 authorized_1c,
             ),
         )
+        if ls:
+            conn.execute(
+                "INSERT OR IGNORE INTO bot_user_accounts(chat_id,ls,created_at) "
+                "SELECT ?,number,? FROM licschet WHERE number=?",
+                (chat_id, msk_now(), ls),
+            )
         conn.commit()
     finally:
         conn.close()
@@ -2275,7 +4026,7 @@ def get_counts() -> dict:
         "pending_confirmation": _count("appeals", "status='pending_confirmation'"),
         "resolved":             _count("appeals", "status='resolved'"),
         "closed":               _count("appeals", "status='closed'"),
-        "pokazaniya":           _count("pokazaniya", "1=1"),
+        "pokazaniya":           _count("meter_readings", "1=1"),
     }
     conn.close()
     return result
@@ -2706,12 +4457,13 @@ def mark_appointment(appointment_id: int, status: str) -> None:
     conn.close()
 
 
-def get_appointments(
+def _appointments_query(
     branch_id: int | None = None,
     date: str | None = None,
     status: str | None = None,
-) -> list[sqlite3.Row]:
-    """Список записей для операторского портала (REQ-СОТ-05-01)."""
+    date_from: str | None = None,
+    date_to: str | None = None,
+) -> tuple[str, list]:
     query = """
         SELECT a.*, b.name AS branch_name, b.address AS branch_address
         FROM appointments a
@@ -2728,12 +4480,42 @@ def get_appointments(
     if status:
         query += " AND a.status=?"
         params.append(status)
+    if date_from:
+        query += " AND a.slot_date>=?"
+        params.append(date_from)
+    if date_to:
+        query += " AND a.slot_date<=?"
+        params.append(date_to)
     query += " ORDER BY a.slot_date, a.slot_time"
+    return query, params
+
+
+def get_appointments(
+    branch_id: int | None = None,
+    date: str | None = None,
+    status: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+) -> list[sqlite3.Row]:
+    """Список записей для операторского портала (REQ-СОТ-05-01)."""
+    query, params = _appointments_query(branch_id, date, status, date_from, date_to)
 
     conn = get_conn()
     rows = conn.execute(query, params).fetchall()
     conn.close()
     return rows
+
+
+def iter_appointments(
+    branch_id: int | None = None,
+    date: str | None = None,
+    status: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+):
+    """Stream every matching appointment without loading all rows into memory."""
+    query, params = _appointments_query(branch_id, date, status, date_from, date_to)
+    yield from _iter_query(query, params)
 
 
 def get_appointment(appointment_id: int) -> sqlite3.Row | None:

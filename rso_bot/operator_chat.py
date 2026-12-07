@@ -22,6 +22,7 @@ from urllib.parse import urlparse
 
 from PIL import Image, ImageOps, UnidentifiedImageError
 
+import analytics
 import database as db
 
 ACTIVE_STATUSES = ("waiting", "active")
@@ -41,7 +42,7 @@ REPORT_REASONS = {
 }
 MODULE_KEYS = (
     "auth", "appeal", "appeal_status", "readings", "faq", "ai",
-    "receipt", "appointment",
+    "receipt", "appointment", "operator", "accounts",
 )
 
 
@@ -204,13 +205,55 @@ def module_enabled(key: str) -> bool:
     return get_module_settings().get(key, False)
 
 
-def update_module_settings(values: dict[str, bool]) -> None:
+def get_module_access_settings() -> dict[str, dict[str, bool]]:
+    defaults = {
+        key: {"enabled": True, "allow_unauthenticated": key in {"auth", "faq", "operator"}}
+        for key in MODULE_KEYS
+    }
+    try:
+        with _connection() as conn:
+            rows = conn.execute(
+                "SELECT module_key,enabled,allow_unauthenticated FROM module_settings"
+            ).fetchall()
+    except sqlite3.OperationalError:
+        return defaults
+    for row in rows:
+        defaults[row["module_key"]] = {
+            "enabled": bool(row["enabled"]),
+            "allow_unauthenticated": bool(row["allow_unauthenticated"]),
+        }
+    return defaults
+
+
+def module_accessible(key: str, *, authenticated: bool) -> bool:
+    # Authorization is the recovery path for every private module.  Hiding or
+    # disabling that path would strand every unauthenticated user, so the bot
+    # always exposes it until a durable account binding exists.
+    if key == "auth" and not authenticated:
+        return True
+    value = get_module_access_settings().get(key)
+    return bool(
+        value and value["enabled"]
+        and (authenticated or value["allow_unauthenticated"])
+    )
+
+
+def update_module_settings(
+    values: dict[str, bool],
+    unauthenticated: dict[str, bool] | None = None,
+) -> None:
+    current = get_module_access_settings()
     with _connection() as conn:
         for key in MODULE_KEYS:
             conn.execute(
-                "INSERT INTO module_settings(module_key,enabled) VALUES(?,?) "
-                "ON CONFLICT(module_key) DO UPDATE SET enabled=excluded.enabled",
-                (key, int(bool(values.get(key)))),
+                "INSERT INTO module_settings(module_key,enabled,allow_unauthenticated) "
+                "VALUES(?,?,?) ON CONFLICT(module_key) DO UPDATE SET "
+                "enabled=excluded.enabled,allow_unauthenticated=excluded.allow_unauthenticated",
+                (
+                    key, int(bool(values.get(key))),
+                    int(bool((unauthenticated or {}).get(key))) if unauthenticated is not None
+                    else int(current.get(key, {}).get("allow_unauthenticated", False)),
+                ),
             )
 
 
@@ -334,6 +377,38 @@ def _supersede_dialog_events_locked(conn: Any, dialog_id: int, reason: str) -> N
     )
 
 
+def close_for_account_change(
+    conn: sqlite3.Connection, chat_id: int, *, actor_user_id: int | None = None,
+) -> None:
+    """End the chat's operator flow inside the caller's account transaction."""
+    row = conn.execute(
+        "SELECT id,status FROM operator_dialogs WHERE chat_id=? AND status IN ('waiting','active')",
+        (chat_id,),
+    ).fetchone()
+    if not row:
+        return
+    dialog_id = row["id"]
+    now = utc_now()
+    reason = "superseded_by_account_change"
+    if not _supersede_operator_delivery_locked(conn, dialog_id, reason, now):
+        raise DeliveryInProgressError(
+            "Сообщение из диалога с оператором сейчас отправляется. Повторите действие через несколько секунд."
+        )
+    _supersede_dialog_events_locked(conn, dialog_id, reason)
+    conn.execute(
+        """UPDATE operator_dialogs SET status=?,closed_at=?,
+           closed_by=(SELECT id FROM users WHERE id=?) WHERE id=?""",
+        ("closed" if row["status"] == "active" else "cancelled", _iso(now), actor_user_id, dialog_id),
+    )
+    _enqueue_outbox_locked(
+        conn, event_key=f"dialog:{dialog_id}:account_changed", dialog_id=dialog_id,
+        chat_id=chat_id, kind="buttons",
+        body="Диалог с оператором завершён из-за изменения привязки лицевых счетов. "
+             "При необходимости начните новый диалог.",
+        buttons=_main_menu_buttons(), now=now,
+    )
+
+
 def transfer_all_dialogs(user_id: int, now: datetime | None = None) -> list[int]:
     """Atomically end a shift and return all assigned dialogs to FIFO."""
     now = now or utc_now()
@@ -397,6 +472,7 @@ def request_dialog(
     faq_context: str | None,
     ai_messages: list[dict[str, str]],
     now: datetime | None = None,
+    verify_account_binding: bool = False,
 ) -> dict[str, Any]:
     now = now or utc_now()
     settings = get_settings()
@@ -405,8 +481,6 @@ def request_dialog(
     if not settings["enabled"] or not has_active_operators(now):
         return {"status": "unavailable"}
     authenticated = bool(profile and profile.get("ls"))
-    if settings["require_auth"] and not authenticated:
-        return {"status": "auth_required"}
     with _connection() as conn:
         conn.execute("BEGIN IMMEDIATE")
         any_active = conn.execute(
@@ -428,6 +502,10 @@ def request_dialog(
         ).fetchone()
         if existing:
             return dict(existing)
+        if verify_account_binding and authenticated and not conn.execute(
+            "SELECT 1 FROM bot_user_accounts WHERE chat_id=? AND ls=?", (chat_id, profile["ls"]),
+        ).fetchone():
+            return {"status": "account_changed"}
         operator_id = _choose_operator(conn, settings, now)
         status = "active" if operator_id else "waiting"
         queue_seq = None
@@ -438,8 +516,9 @@ def request_dialog(
         cur = conn.execute(
             """INSERT INTO operator_dialogs
                (chat_id,operator_id,status,queue_seq,authenticated,client_fio,client_ls,
-                client_address,faq_context,ai_context_json,created_at,assigned_at,last_activity_at)
-               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                client_address,faq_context,ai_context_json,created_at,assigned_at,last_activity_at,
+                analytics_legacy)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,0)""",
             (
                 chat_id, operator_id, status, queue_seq, int(authenticated),
                 profile.get("fio") if authenticated else None,
@@ -450,6 +529,17 @@ def request_dialog(
                 _iso(now), _iso(now) if operator_id else None, _iso(now),
             ),
         )
+        if operator_id:
+            conn.execute(
+                "UPDATE operator_dialogs SET first_assigned_at=? WHERE id=?",
+                (_iso(now), cur.lastrowid),
+            )
+            analytics.record_event_in_transaction(
+                conn, "operator_assigned", dialog_id=cur.lastrowid,
+                operator_id=operator_id,
+                dedupe_key=f"operator:{cur.lastrowid}:assigned:1",
+                occurred_at=now,
+            )
         dialog_id = cur.lastrowid
         if status == "active":
             conn.execute(
@@ -518,11 +608,23 @@ def assign_waiting(now: datetime | None = None) -> list[dict[str, Any]]:
             if not waiting or not operator_id:
                 break
             was_reassignment = bool(waiting["reassignment_pending"])
+            is_first_known_assignment = bool(
+                waiting["analytics_legacy"]
+                and waiting["operator_id"] is None
+                and waiting["assigned_at"] is None
+                and waiting["first_assigned_at"] is None
+                and not was_reassignment
+            )
             cur = conn.execute(
                 """UPDATE operator_dialogs SET status='active',operator_id=?,assigned_at=?,
-                   last_activity_at=?,warned_at=NULL,reassignment_pending=0
+                   first_assigned_at=COALESCE(first_assigned_at,?),
+                   last_activity_at=?,warned_at=NULL,reassignment_pending=0,
+                   analytics_legacy=CASE WHEN ? THEN 0 ELSE analytics_legacy END
                    WHERE id=? AND status='waiting'""",
-                (operator_id, _iso(now), _iso(now), waiting["id"]),
+                (
+                    operator_id, _iso(now), _iso(now), _iso(now),
+                    int(is_first_known_assignment), waiting["id"],
+                ),
             )
             if not cur.rowcount:
                 continue
@@ -552,6 +654,19 @@ def assign_waiting(now: datetime | None = None) -> list[dict[str, Any]]:
                 now=now,
             )
             assigned.append({"dialog_id": waiting["id"], "chat_id": waiting["chat_id"], "operator_id": operator_id})
+            analytics.record_event_in_transaction(
+                conn, "operator_assigned", dialog_id=waiting["id"],
+                operator_id=operator_id,
+                dedupe_key=f"operator:{waiting['id']}:assigned:{assignment_no}",
+                occurred_at=now,
+            )
+            if was_reassignment:
+                analytics.record_event_in_transaction(
+                    conn, "operator_reassigned", dialog_id=waiting["id"],
+                    operator_id=operator_id,
+                    dedupe_key=f"operator:{waiting['id']}:reassigned:{assignment_no}",
+                    occurred_at=now,
+                )
     return assigned
 
 
@@ -581,7 +696,7 @@ def terminal_notification_owned(chat_id: int) -> bool:
             row = conn.execute(
                 """SELECT status,next_retry_at FROM operator_outbox
                    WHERE dialog_id=? AND kind='buttons' AND message_id IS NULL
-                     AND (event_key=? OR event_key=? OR event_key=? OR event_key=?
+                     AND (event_key=? OR event_key=? OR event_key=? OR event_key=? OR event_key=?
                           OR event_key LIKE 'report:%:closed')
                    ORDER BY id DESC LIMIT 1""",
                 (
@@ -589,6 +704,7 @@ def terminal_notification_owned(chat_id: int) -> bool:
                     f"dialog:{dialog['id']}:timed_out",
                     f"dialog:{dialog['id']}:cancelled_by_client",
                     f"dialog:{dialog['id']}:waiting_timeout",
+                    f"dialog:{dialog['id']}:account_changed",
                 ),
             ).fetchone()
     except sqlite3.OperationalError:
@@ -615,7 +731,7 @@ def ensure_terminal_notification(chat_id: int, now: datetime | None = None) -> d
         existing = conn.execute(
             """SELECT * FROM operator_outbox WHERE dialog_id=? AND kind='buttons'
                AND message_id IS NULL
-               AND (event_key=? OR event_key=? OR event_key=? OR event_key=?
+               AND (event_key=? OR event_key=? OR event_key=? OR event_key=? OR event_key=?
                     OR event_key LIKE 'report:%:closed')
                ORDER BY id DESC LIMIT 1""",
             (
@@ -623,6 +739,7 @@ def ensure_terminal_notification(chat_id: int, now: datetime | None = None) -> d
                 f"dialog:{dialog['id']}:timed_out",
                 f"dialog:{dialog['id']}:cancelled_by_client",
                 f"dialog:{dialog['id']}:waiting_timeout",
+                f"dialog:{dialog['id']}:account_changed",
             ),
         ).fetchone()
         if existing:
@@ -845,7 +962,11 @@ def rate_dialog(chat_id: int, dialog_id: int, rating: int, now: datetime | None 
     with _connection() as conn:
         cur = conn.execute(
             """UPDATE operator_dialogs SET rating=?,rated_at=?
-               WHERE id=? AND chat_id=? AND status IN ('closed','timed_out') AND rating IS NULL""",
+               WHERE id=? AND chat_id=? AND status IN ('closed','timed_out') AND rating IS NULL
+                 AND NOT EXISTS (
+                     SELECT 1 FROM operator_outbox WHERE dialog_id=operator_dialogs.id
+                         AND event_key='dialog:' || operator_dialogs.id || ':account_changed'
+                 )""",
             (rating, _iso(now), dialog_id, chat_id),
         )
     return bool(cur.rowcount)
@@ -861,17 +982,72 @@ def rating_report() -> list[dict[str, Any]]:
     return [dict(row) for row in rows]
 
 
-def list_history(limit: int = 200) -> list[dict[str, Any]]:
-    limit = max(1, min(int(limit), 500))
-    with _connection() as conn:
-        rows = conn.execute(
-            """SELECT d.*,u.name operator_name FROM operator_dialogs d
+def _history_query(
+    limit: int | None = 200,
+    *,
+    status: str | None = None,
+    operator_id: int | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+) -> tuple[str, list[Any]]:
+    query = """SELECT d.*,u.name operator_name FROM operator_dialogs d
                LEFT JOIN users u ON u.id=d.operator_id
-               WHERE d.status IN ('closed','timed_out','cancelled')
-               ORDER BY COALESCE(d.closed_at,d.created_at) DESC,d.id DESC LIMIT ?""",
-            (limit,),
-        ).fetchall()
+               WHERE d.status IN ('closed','timed_out','cancelled')"""
+    params: list[Any] = []
+    if status in {"closed", "timed_out", "cancelled"}:
+        query += " AND d.status=?"
+        params.append(status)
+    if operator_id is not None:
+        query += " AND d.operator_id=?"
+        params.append(operator_id)
+    if date_from:
+        query += " AND COALESCE(d.closed_at,d.created_at)>=?"
+        params.append(date_from)
+    if date_to:
+        query += " AND COALESCE(d.closed_at,d.created_at)<?"
+        params.append(date_to)
+    query += " ORDER BY COALESCE(d.closed_at,d.created_at) DESC,d.id DESC"
+    if limit is not None:
+        query += " LIMIT ?"
+        params.append(max(1, min(int(limit), 500)))
+    return query, params
+
+
+def list_history(
+    limit: int | None = 200,
+    *,
+    status: str | None = None,
+    operator_id: int | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+) -> list[dict[str, Any]]:
+    query, params = _history_query(
+        limit, status=status, operator_id=operator_id,
+        date_from=date_from, date_to=date_to,
+    )
+    with _connection() as conn:
+        rows = conn.execute(query, params).fetchall()
     return [dict(row) for row in rows]
+
+
+def iter_history(
+    *,
+    status: str | None = None,
+    operator_id: int | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    batch_size: int = 500,
+):
+    """Stream all matching closed dialogs without the UI history limit."""
+    query, params = _history_query(
+        None, status=status, operator_id=operator_id,
+        date_from=date_from, date_to=date_to,
+    )
+    with _connection() as conn:
+        cursor = conn.execute(query, params)
+        while batch := cursor.fetchmany(batch_size):
+            for row in batch:
+                yield dict(row)
 
 
 def get_history_dialog(dialog_id: int) -> dict[str, Any] | None:
@@ -1142,6 +1318,11 @@ def process_timeouts(now: datetime | None = None) -> dict[str, list[dict[str, An
                 (queue_seq, _iso(now), row["id"]),
             )
             result["requeued"].append(dict(row))
+            analytics.record_event_in_transaction(
+                conn, "operator_connection_lost", dialog_id=row["id"],
+                dedupe_key=f"operator:{row['id']}:lost:{row['assigned_at']}",
+                occurred_at=now,
+            )
         warn_at = _iso(now - timedelta(minutes=int(settings["inactivity_timeout_min"] - settings["warning_before_min"])))
         close_at = _iso(now - timedelta(minutes=int(settings["inactivity_timeout_min"])))
         warns = conn.execute(

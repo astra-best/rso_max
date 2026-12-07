@@ -33,9 +33,10 @@ import shutil
 import sqlite3
 import time
 import uuid
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from functools import wraps
 from logging.handlers import RotatingFileHandler
+from zoneinfo import ZoneInfo
 
 from flask import (
     Flask,
@@ -51,13 +52,14 @@ from flask import (
 )
 from werkzeug.security import check_password_hash, generate_password_hash
 
+import analytics
 import client_api
 import database as db
+import excel_exports
 from config import (
     API,
     APP_ENV,
     DB_PATH,
-    ENABLE_1C_INTEGRATION,
     LOG_BACKUP_COUNT,
     LOG_FILE,
     LOG_LEVEL,
@@ -107,7 +109,23 @@ log = _setup_logger()
 
 app = Flask(__name__)
 app.secret_key = SECRET_KEY
-app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Lax")
+MAX_CONTENT_LENGTH = int(os.getenv("MAX_CONTENT_LENGTH", str(128 * 1024 * 1024)))
+if MAX_CONTENT_LENGTH <= 0:
+    raise RuntimeError("MAX_CONTENT_LENGTH must be a positive number of bytes")
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    MAX_CONTENT_LENGTH=MAX_CONTENT_LENGTH,
+)
+
+
+@app.errorhandler(413)
+def request_too_large(_error):
+    flash(
+        f"Размер запроса превышает допустимый лимит {MAX_CONTENT_LENGTH} байт",
+        "error",
+    )
+    return redirect(url_for("upload_page"))
 
 
 @app.get("/healthz")
@@ -350,17 +368,56 @@ def _csrf_token() -> str:
     return token
 
 
-def _enrich_appeals(rows) -> list[dict]:
+def _iter_enriched_appeals(rows):
     """Дополняет список обращений читаемыми метками."""
-    result = []
     for r in rows:
         d = dict(r)
         d["status_label"]   = STATUSES.get(d.get("status", ""), d.get("status", ""))
         d["status_color"]   = STATUS_COLORS.get(d.get("status", ""), "muted")
         d["category_label"] = CATEGORIES.get(d.get("category", ""), d.get("category", ""))
         d["channel_label"]  = CHANNELS.get(d.get("channel", ""), d.get("channel", ""))
-        result.append(d)
-    return result
+        yield d
+
+
+def _enrich_appeals(rows) -> list[dict]:
+    return list(_iter_enriched_appeals(rows))
+
+
+def _appeal_filters() -> dict[str, str | None]:
+    def date_arg(name: str, *, needs_next_day: bool = False) -> str | None:
+        raw = request.args.get(name) or None
+        if raw is None:
+            return None
+        if len(raw) != 10 or raw[4] != "-" or raw[7] != "-":
+            abort(400, description="Некорректная дата")
+        try:
+            parsed = date.fromisoformat(raw)
+        except ValueError:
+            abort(400, description="Некорректная дата")
+        if needs_next_day and parsed == date.max:
+            abort(400, description="Некорректная дата")
+        return raw
+
+    return {
+        "status": request.args.get("status") or None,
+        "category": request.args.get("category") or None,
+        "priority": request.args.get("priority") or None,
+        "date_from": date_arg("date_from"),
+        "date_to": date_arg("date_to", needs_next_day=True),
+    }
+
+
+def _xlsx_response(output, prefix: str):
+    filename = f"{prefix}_{datetime.now(ZoneInfo('Europe/Moscow')).strftime('%Y-%m-%d')}.xlsx"
+    response = send_file(
+        output,
+        mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        as_attachment=True,
+        download_name=filename,
+        max_age=0,
+    )
+    response.headers["Cache-Control"] = "private, no-store"
+    return response
 
 
 # ── Авторизация ───────────────────────────────────────────────────────────────
@@ -453,6 +510,33 @@ def index():
     )
 
 
+def _human_duration(seconds: float | None) -> str:
+    if seconds is None:
+        return "—"
+    total = max(0, round(seconds))
+    hours, remainder = divmod(total, 3600)
+    minutes, secs = divmod(remainder, 60)
+    if hours:
+        return f"{hours} ч {minutes} мин"
+    if minutes:
+        return f"{minutes} мин {secs} с"
+    return f"{secs} с"
+
+
+@app.get("/analytics")
+@admin_required
+def analytics_dashboard():
+    try:
+        period = analytics.parse_period(request.args.get("from"), request.args.get("to"))
+    except ValueError as exc:
+        abort(400, description=str(exc))
+    report = analytics.build_dashboard(period)
+    return render_template(
+        "analytics.html", report=report, period=period,
+        human_duration=_human_duration, user=session["user"],
+    )
+
+
 # ── ИИ-помощник ─────────────────────────────────────────────────────────────────────────
 
 @app.route("/ai-settings", methods=["GET", "POST"])
@@ -495,19 +579,8 @@ def ai_settings_page():
 @app.route("/appeals")
 @login_required
 def appeals_list():
-    status_filter   = request.args.get("status")   or None
-    category_filter = request.args.get("category") or None
-    priority_filter = request.args.get("priority") or None
-    date_from       = request.args.get("date_from") or None
-    date_to         = request.args.get("date_to")   or None
-
-    rows = db.list_appeals(
-        status=status_filter,
-        category=category_filter,
-        priority=priority_filter,
-        date_from=date_from,
-        date_to=date_to,
-    )
+    filters = _appeal_filters()
+    rows = db.list_appeals(**filters)
     appeals = _enrich_appeals(rows)
     counts  = db.get_counts()
 
@@ -519,15 +592,38 @@ def appeals_list():
         status_colors=STATUS_COLORS,
         categories=CATEGORIES,
         channels=CHANNELS,
-        current_filters={
-            "status":   status_filter,
-            "category": category_filter,
-            "priority": priority_filter,
-            "date_from": date_from,
-            "date_to":   date_to,
-        },
+        current_filters=filters,
         user=session["user"],
     )
+
+
+@app.get("/appeals/export.xlsx")
+@login_required
+def appeals_export():
+    rows = _iter_enriched_appeals(db.iter_appeals(**_appeal_filters()))
+    columns = (
+        ("Номер обращения", 22), ("Лицевой счёт", 18), ("Категория", 24),
+        ("Приоритет", 14), ("Текст обращения", 55), ("Статус", 22),
+        ("Канал", 16), ("Источник", 16), ("Дата подачи", 20), ("Дата закрытия", 20),
+    )
+    output = excel_exports.build_workbook(
+        "Обращения", columns,
+        (
+            (
+                excel_exports.safe_text(row.get("ticket_no")),
+                excel_exports.safe_text(row.get("ls")),
+                excel_exports.safe_text(row.get("category_label")),
+                "Высокий" if row.get("priority") == "high" else "Обычный",
+                excel_exports.safe_text(row.get("body")),
+                excel_exports.safe_text(row.get("status_label")),
+                excel_exports.safe_text(row.get("channel_label")),
+                excel_exports.safe_text(row.get("source") or "unknown/legacy"),
+                excel_exports.parse_datetime(row.get("created_at")),
+                excel_exports.parse_datetime(row.get("closed_at")),
+            ) for row in rows
+        ), table_name="AppealsExport",
+    )
+    return _xlsx_response(output, "appeals")
 
 
 # ── Карточка обращения ────────────────────────────────────────────────────────
@@ -653,15 +749,20 @@ def legacy_list():
 
 # ── Показания ─────────────────────────────────────────────────────────────────
 
+PORTAL_READINGS_LIMIT = 1000
+
+
 @app.route("/pokazaniya")
 @login_required
 def pokazaniya():
-    rows = db.get_pokazaniya_with_prev()
+    # Только показания по приборам 1С (meter_readings); архив старого формата
+    # в таблице pokazaniya на странице не выводится.
+    rows = db.list_meter_readings(PORTAL_READINGS_LIMIT)
     return render_template(
         "pokazaniya.html",
         rows=rows,
+        limit=PORTAL_READINGS_LIMIT,
         user=session["user"],
-        integration_1c_enabled=ENABLE_1C_INTEGRATION,
     )
 
 
@@ -721,24 +822,38 @@ def upload_file():
         flash("Файл не выбран", "error")
         return redirect(url_for("upload_page"))
     file = request.files["file"]
-    if not file.filename or not file.filename.endswith(".xlsx"):
-        flash("Допускается только .xlsx", "error")
+    if not file.filename or not file.filename.lower().endswith(".txt"):
+        flash("Допускается только .txt с JSON", "error")
         return redirect(url_for("upload_page"))
 
-    upload_dir = os.path.dirname(os.path.abspath(DB_PATH))
-    filepath = os.path.join(upload_dir, "Данные_по_ЛС.xlsx")
     try:
-        os.makedirs(upload_dir, exist_ok=True)
-        file.save(filepath)
-        db.import_from_excel(filepath)
+        payload = file.stream.read(MAX_CONTENT_LENGTH + 1)
+        if len(payload) > MAX_CONTENT_LENGTH:
+            flash(
+                f"Размер файла превышает допустимый лимит {MAX_CONTENT_LENGTH} байт",
+                "error",
+            )
+            return redirect(url_for("upload_page"))
+        result = db.import_from_1c_json(payload)
     except Exception as exc:
-        log.exception("Ошибка импорта Excel")
+        log.exception("Ошибка импорта JSON из 1С")
         flash(f"Ошибка импорта: {exc}", "error")
         return redirect(url_for("upload_page"))
 
-    flash("Файл успешно загружен и импортирован", "success")
+    flash(
+        f"Импорт завершён: ЛС {result.get('accounts_imported', 0)}, "
+        f"точек учёта {result.get('points_imported', 0)}, "
+        f"приборов {result.get('meters_imported', 0)}, "
+        f"шкал {result.get('scales_imported', 0)}, "
+        f"тарифных зон {result.get('zones_imported', 0)}",
+        "success",
+    )
+    if result.get("skipped", 0) > 0:
+        flash(
+            f"Пропущено элементов: {result['skipped']}, подробности в логе",
+            "warning",
+        )
     return redirect(url_for("upload_page"))
-
 
 # ── Управление лицевыми счетами ──────────────────────────────────────────────
 
@@ -790,6 +905,147 @@ def account_create():
         else:
             flash("Лицевой счёт с таким номером уже существует", "error")
     return redirect(url_for("accounts_page"))
+
+
+@app.route("/accounts/unlink", methods=["POST"])
+@admin_required
+@csrf_protected
+def account_unlink():
+    try:
+        chat_id = int(request.form.get("chat_id", ""))
+    except (TypeError, ValueError):
+        abort(400)
+    ls = request.form.get("ls", "").strip()
+    if not ls:
+        abort(400)
+    actor = session["user"]
+    try:
+        # Same operation as before, now recorded in the resident's history.
+        db.admin_unlink_bot_user_account(
+            chat_id, ls, actor_user_id=actor["id"], actor_name=actor["name"],
+            notify=False,
+        )
+    except operator_chat.DeliveryInProgressError as exc:
+        flash(str(exc), "error")
+    except ValueError:
+        flash("Привязка уже отсутствует", "error")
+    except sqlite3.DatabaseError:
+        log.error("Ошибка БД при отвязке лицевого счёта")
+        flash("Не удалось отвязать лицевой счёт. Попробуйте позже.", "error")
+    else:
+        flash("Привязка удалена", "success")
+    return redirect(url_for("accounts_page"))
+
+
+# ── Жители бота: смена ЛС и сброс авторизации ────────────────────────────────
+
+@app.route("/residents")
+@admin_required
+def residents_page():
+    query = db.normalize_lschet_search(request.args.get("q"))
+    try:
+        requested_page = int(request.args.get("page", "1"))
+    except ValueError:
+        requested_page = 1
+    total = db.count_residents(query)
+    total_pages = max(1, (total + _ACCOUNTS_PAGE_SIZE - 1) // _ACCOUNTS_PAGE_SIZE)
+    page = min(max(requested_page, 1), total_pages)
+    residents = db.list_residents(
+        query, limit=_ACCOUNTS_PAGE_SIZE, offset=(page - 1) * _ACCOUNTS_PAGE_SIZE,
+    )
+    return render_template(
+        "residents.html", residents=residents, page=page, query=query,
+        total=total, total_pages=total_pages, user=session["user"],
+    )
+
+
+@app.route("/residents/<int:chat_id>")
+@admin_required
+def resident_detail(chat_id: int):
+    resident = db.get_bot_user(chat_id)
+    if resident is None:
+        flash("Житель не найден", "error")
+        return redirect(url_for("residents_page"))
+    return render_template(
+        "resident_detail.html",
+        resident=resident,
+        accounts=db.list_account_bindings(chat_id),
+        events=db.list_bot_user_account_events(chat_id),
+        event_types=db.ACCOUNT_EVENT_TYPES,
+        event_reasons=db.ACCOUNT_EVENT_REASONS,
+        csrf_token=_csrf_token(),
+        user=session["user"],
+    )
+
+
+def _resident_action(chat_id: int, action, success_message: str):
+    """Run one resident mutation and translate its errors into flash messages."""
+    try:
+        action()
+    except ValueError as exc:
+        flash(str(exc), "error")
+    except sqlite3.DatabaseError:
+        log.error("Ошибка БД при изменении привязки жителя chat_id=%s", chat_id)
+        flash("Не удалось сохранить изменения. Попробуйте позже.", "error")
+    else:
+        log.info(
+            "Привязка жителя изменена chat_id=%s admin_id=%s",
+            chat_id, session["user"]["id"],
+        )
+        flash(success_message, "success")
+    return redirect(url_for("resident_detail", chat_id=chat_id))
+
+
+def _resident_common_args() -> dict:
+    actor = session["user"]
+    return {
+        "actor_user_id": actor["id"],
+        "actor_name": actor["name"],
+        "comment": request.form.get("comment"),
+        "notify": request.form.get("notify") == "on",
+    }
+
+
+@app.route("/residents/<int:chat_id>/change-ls", methods=["POST"])
+@admin_required
+@csrf_protected
+def resident_change_ls(chat_id: int):
+    """«Сменился лицевой счёт»: replace the account now or let the resident add it."""
+    old_ls = request.form.get("old_ls", "")
+    mode = request.form.get("mode", "replace")
+    common = _resident_common_args()
+    if mode == "unlink":
+        return _resident_action(
+            chat_id,
+            lambda: db.admin_unlink_bot_user_account(chat_id, old_ls, **common),
+            "Лицевой счёт отвязан. Новый житель добавит сам в боте.",
+        )
+    if mode != "replace":
+        flash("Неизвестный вариант смены лицевого счёта", "error")
+        return redirect(url_for("resident_detail", chat_id=chat_id))
+    return _resident_action(
+        chat_id,
+        lambda: db.admin_replace_bot_user_account(
+            chat_id, old_ls, request.form.get("new_ls", ""), **common,
+        ),
+        "Лицевой счёт жителя заменён.",
+    )
+
+
+@app.route("/residents/<int:chat_id>/reset-auth", methods=["POST"])
+@admin_required
+@csrf_protected
+def resident_reset_auth(chat_id: int):
+    """«Изменилась почта/пароль»: revoke all bindings until the next login."""
+    reason = request.form.get("reason", "")
+    if reason not in {"email_changed", "password_changed"}:
+        flash("Укажите, что изменилось: почта или пароль", "error")
+        return redirect(url_for("resident_detail", chat_id=chat_id))
+    return _resident_action(
+        chat_id,
+        lambda: db.admin_reset_bot_user_auth(chat_id, reason, **_resident_common_args()),
+        "Авторизация жителя сброшена. При следующем обращении бот попросит войти заново.",
+    )
 
 
 # ── Управление пользователями ─────────────────────────────────────────────────
@@ -1257,7 +1513,9 @@ def operator_chat_settings_page():
         try:
             operator_chat.update_settings(
                 enabled=request.form.get("enabled") == "on",
-                require_auth=request.form.get("require_auth") == "on",
+                # Deprecated: module_settings.allow_unauthenticated is the
+                # single authoritative access policy for operator chat.
+                require_auth=False,
                 heartbeat_timeout_sec=request.form.get("heartbeat_timeout_sec"),
                 reconnect_grace_sec=request.form.get("reconnect_grace_sec"),
                 max_active_dialogs=request.form.get("max_active_dialogs"),
@@ -1267,7 +1525,10 @@ def operator_chat_settings_page():
                 report_threshold=request.form.get("report_threshold"),
                 evidence_retention_days=request.form.get("evidence_retention_days"),
             )
-            operator_chat.update_module_settings({key: request.form.get(f"module_{key}") == "on" for key in operator_chat.MODULE_KEYS})
+            operator_chat.update_module_settings(
+                {key: request.form.get(f"module_{key}") == "on" for key in operator_chat.MODULE_KEYS},
+                {key: request.form.get(f"public_{key}") == "on" for key in operator_chat.MODULE_KEYS},
+            )
         except (ValueError, TypeError) as exc:
             flash(str(exc), "error")
         else:
@@ -1275,7 +1536,7 @@ def operator_chat_settings_page():
             return redirect(url_for("operator_chat_settings_page"))
     return render_template(
         "operator_chat_settings.html", user=session["user"], csrf_token=_csrf_token(),
-        settings=operator_chat.get_settings(), modules=operator_chat.get_module_settings(),
+        settings=operator_chat.get_settings(), modules=operator_chat.get_module_access_settings(),
         ratings=operator_chat.rating_report(),
     )
 
@@ -1283,10 +1544,82 @@ def operator_chat_settings_page():
 @app.get("/operator-chat/history")
 @admin_required
 def operator_chat_history_page():
+    filters = _operator_history_filters()
     return render_template(
         "operator_chat_history.html", user=session["user"],
-        dialogs=operator_chat.list_history(),
+        dialogs=operator_chat.list_history(**filters),
+        current_filters=dict(request.args),
+        operators=[row for row in db.get_all_users() if row["role"] == "operator"],
     )
+
+
+def _operator_history_filters() -> dict:
+    status = request.args.get("status") or None
+    if status and status not in {"closed", "timed_out", "cancelled"}:
+        abort(400, description="Некорректный статус")
+    operator_raw = request.args.get("operator_id") or None
+    try:
+        operator_id = int(operator_raw) if operator_raw else None
+    except ValueError:
+        abort(400, description="Некорректный оператор")
+    if operator_id is not None and not 1 <= operator_id <= 2**63 - 1:
+        abort(400, description="Некорректный оператор")
+    date_from_raw = request.args.get("date_from") or None
+    date_to_raw = request.args.get("date_to") or None
+
+    def utc_boundary(raw: str | None, *, next_day: bool = False) -> str | None:
+        if raw is None:
+            return None
+        if len(raw) != 10 or raw[4] != "-" or raw[7] != "-":
+            abort(400, description="Некорректная дата")
+        try:
+            parsed = date.fromisoformat(raw)
+        except ValueError:
+            abort(400, description="Некорректная дата")
+        if next_day:
+            try:
+                parsed += timedelta(days=1)
+            except OverflowError:
+                abort(400, description="Некорректная дата")
+        moscow_midnight = datetime.combine(parsed, datetime.min.time(), ZoneInfo("Europe/Moscow"))
+        return moscow_midnight.astimezone(timezone.utc).isoformat()
+
+    return {
+        "status": status, "operator_id": operator_id,
+        "date_from": utc_boundary(date_from_raw),
+        "date_to": utc_boundary(date_to_raw, next_day=True),
+    }
+
+
+@app.get("/operator-chat/history/export.xlsx")
+@admin_required
+def operator_chat_history_export():
+    rows = operator_chat.iter_history(**_operator_history_filters())
+    columns = (
+        ("Номер диалога", 16), ("Клиент", 30), ("Лицевой счёт", 18),
+        ("Адрес", 38), ("Оператор", 28), ("Статус", 18),
+        ("Создан", 20), ("Первое назначение", 20), ("Закрыт", 20),
+        ("Оценка", 12), ("Контекст FAQ", 55),
+    )
+    output = excel_exports.build_workbook(
+        "История диалогов", columns,
+        (
+            (
+                excel_exports.safe_text(row.get("id")),
+                excel_exports.safe_text(row.get("client_fio") or "Неавторизованный/удалён"),
+                excel_exports.safe_text(row.get("client_ls")),
+                excel_exports.safe_text(row.get("client_address")),
+                excel_exports.safe_text(row.get("operator_name")),
+                excel_exports.safe_text(row.get("status")),
+                excel_exports.parse_datetime(row.get("created_at"), utc_to_moscow=True),
+                excel_exports.parse_datetime(row.get("first_assigned_at"), utc_to_moscow=True),
+                excel_exports.parse_datetime(row.get("closed_at"), utc_to_moscow=True),
+                row.get("rating"),
+                excel_exports.safe_text(row.get("faq_context")),
+            ) for row in rows
+        ), table_name="OperatorDialogsExport",
+    )
+    return _xlsx_response(output, "operator_dialogs")
 
 
 @app.get("/operator-chat/api/history")
@@ -1431,14 +1764,33 @@ WEEKDAYS = {
 }
 
 
-def _enrich_appointments(rows) -> list[dict]:
-    result = []
+def _iter_enriched_appointments(rows):
     for r in rows:
         d = dict(r)
         d["status_label"] = APPOINTMENT_STATUSES.get(d.get("status", ""), d.get("status", ""))
         d["status_color"] = APPOINTMENT_STATUS_COLORS.get(d.get("status", ""), "muted")
-        result.append(d)
-    return result
+        yield d
+
+
+def _enrich_appointments(rows) -> list[dict]:
+    return list(_iter_enriched_appointments(rows))
+
+
+def _appointment_filters() -> dict:
+    branch_id_raw = request.args.get("branch_id") or None
+    try:
+        branch_id = int(branch_id_raw) if branch_id_raw else None
+    except ValueError:
+        abort(400, description="Некорректный филиал")
+    if branch_id is not None and not 1 <= branch_id <= 2**63 - 1:
+        abort(400, description="Некорректный филиал")
+    return {
+        "branch_id": branch_id,
+        "date": request.args.get("date") or None,
+        "status": request.args.get("status") or None,
+        "date_from": request.args.get("date_from") or None,
+        "date_to": request.args.get("date_to") or None,
+    }
 
 
 # ── Записи на приём (REQ-СОТ-05) ─────────────────────────────────────────────
@@ -1446,12 +1798,8 @@ def _enrich_appointments(rows) -> list[dict]:
 @app.route("/appointments")
 @login_required
 def appointments_list():
-    branch_id_raw = request.args.get("branch_id") or None
-    date_filter   = request.args.get("date") or None
-    status_filter = request.args.get("status") or None
-    branch_id     = int(branch_id_raw) if branch_id_raw else None
-
-    rows = db.get_appointments(branch_id=branch_id, date=date_filter, status=status_filter)
+    filters = _appointment_filters()
+    rows = db.get_appointments(**filters)
     appointments = _enrich_appointments(rows)
     branches = db.get_branches()
 
@@ -1461,12 +1809,45 @@ def appointments_list():
         branches=branches,
         statuses=APPOINTMENT_STATUSES,
         current_filters={
-            "branch_id": branch_id_raw,
-            "date":      date_filter,
-            "status":    status_filter,
+            "branch_id": str(filters["branch_id"]) if filters["branch_id"] is not None else None,
+            "date":      filters["date"],
+            "status":    filters["status"],
         },
         user=session["user"],
     )
+
+
+@app.get("/appointments/export.xlsx")
+@login_required
+def appointments_export():
+    rows = _iter_enriched_appointments(db.iter_appointments(**_appointment_filters()))
+    columns = (
+        ("Номер записи", 16), ("Дата приёма", 16), ("Время приёма", 14),
+        ("Филиал", 30), ("Адрес филиала", 38), ("Лицевой счёт", 18),
+        ("Тема", 45), ("Статус", 18), ("Канал", 14), ("Создана", 20),
+        ("Отменена", 20), ("Причина отмены", 40), ("Кем отменена", 18),
+    )
+    output = excel_exports.build_workbook(
+        "Записи на приём", columns,
+        (
+            (
+                excel_exports.safe_text(row.get("id")),
+                excel_exports.parse_date(row.get("slot_date")),
+                excel_exports.parse_time(row.get("slot_time")),
+                excel_exports.safe_text(row.get("branch_name")),
+                excel_exports.safe_text(row.get("branch_address")),
+                excel_exports.safe_text(row.get("ls")),
+                excel_exports.safe_text(row.get("theme")),
+                excel_exports.safe_text(row.get("status_label")),
+                excel_exports.safe_text(row.get("channel")),
+                excel_exports.parse_datetime(row.get("created_at")),
+                excel_exports.parse_datetime(row.get("cancelled_at")),
+                excel_exports.safe_text(row.get("cancel_reason")),
+                excel_exports.safe_text(row.get("cancelled_by")),
+            ) for row in rows
+        ), table_name="AppointmentsExport",
+    )
+    return _xlsx_response(output, "appointments")
 
 
 @app.route("/appointments/<int:appointment_id>/cancel", methods=["POST"])
