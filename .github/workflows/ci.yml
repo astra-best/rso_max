@@ -142,15 +142,23 @@ jobs:
         run: docker compose --project-name rso-ci down --volumes --remove-orphans
 
   full:
-    name: Full CI
+    name: Tests and quality checks
     if: >-
-      (github.event_name == 'push' && github.ref_name == 'main') ||
-      (github.event_name == 'pull_request' && github.base_ref == 'main')
+      always() &&
+      ((github.event_name == 'push' && github.ref_name == 'main') ||
+       (github.event_name == 'pull_request' &&
+        (github.base_ref == 'Main_test' || github.base_ref == 'main')))
     needs: fast
     runs-on: ubuntu-latest
     timeout-minutes: 35
 
     steps:
+      - name: Require Fast CI success
+        if: needs.fast.result != 'success'
+        run: |
+          echo "Fast CI must succeed before the required checks can pass."
+          exit 1
+
       - name: Check out repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
