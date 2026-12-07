@@ -445,16 +445,20 @@ def _cb_account_unlink(chat_id: int, st: dict, arg: str) -> None:
 
 
 def _cb_account_unlink_yes(chat_id: int, st: dict, arg: str) -> None:
-    _clear_flow(st)
-    if str(st.get("ls")) == arg:
-        # Compatibility cache must not keep pointing at the removed account.
-        st.pop("ls", None)
-        st.pop("authorized_1c", None)
     try:
         accounts.unlink(chat_id, arg, _account_management_dependencies())
+    except operator_chat.DeliveryInProgressError as exc:
+        send_message(chat_id, str(exc))
     except sqlite3.DatabaseError:
+        _clear_flow(st)
         log.error("Не удалось отвязать лицевой счёт chat_id=%s", chat_id)
         send_main_menu(chat_id, "⚠️ Не удалось отвязать лицевой счёт. Попробуйте позже.")
+    else:
+        _clear_flow(st)
+        if str(st.get("ls")) == arg:
+            # Compatibility cache must not keep pointing at the removed account.
+            st.pop("ls", None)
+            st.pop("authorized_1c", None)
 
 
 # ── Ввод и валидация показаний ────────────────────────────────────────────────
@@ -739,8 +743,11 @@ def _start_operator_chat(chat_id: int) -> None:
     ai_session = db.get_ai_session(chat_id, create_if_missing=False)
     dialog = operator_chat.request_dialog(
         chat_id, profile=profile, faq_context=state.get("ai_faq_context") or ai_session.get("faq_context"),
-        ai_messages=ai_session.get("history", [])[-5:],
+        ai_messages=ai_session.get("history", [])[-5:], verify_account_binding=True,
     )
+    if dialog["status"] == "account_changed":
+        _cancel_revoked_account_flow(chat_id, state)
+        return
     if dialog["status"] == "unavailable":
         send_message(chat_id, "Сейчас нет доступных операторов.")
         return

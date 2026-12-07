@@ -412,3 +412,127 @@ def test_sidebar_opens_active_group_without_javascript(residents_db) -> None:
     html = client.get("/residents").text
     assert re.search(r'class="nav-group open has-active" data-group="data"', html)
     assert re.search(r'class="nav-group" data-group="clients"', html)
+
+
+@pytest.fixture()
+def resident_operator(residents_db) -> int:
+    ok, _ = db.create_user("test-operator", "initial-password", "Оператор", "operator")
+    assert ok
+    operator_id = db.get_user("test-operator")["id"]
+    operator_chat.update_settings(enabled=True, require_auth=False, max_active_dialogs=1)
+    operator_chat.start_shift(operator_id)
+    return operator_id
+
+
+def _request_resident_dialog(*, ls="100001") -> dict:
+    return operator_chat.request_dialog(
+        42, profile={"ls": ls}, faq_context=None, ai_messages=[], verify_account_binding=True,
+    )
+
+
+@pytest.mark.parametrize(("path", "data", "bindings"), [
+    ("/residents/42/change-ls", {"old_ls": "100001", "new_ls": "200002"}, ["200002", "300003"]),
+    ("/residents/42/change-ls", {"mode": "unlink", "old_ls": "100001"}, ["300003"]),
+    ("/accounts/unlink", {"chat_id": "42", "ls": "100001"}, ["300003"]),
+    ("/residents/42/reset-auth", {"reason": "email_changed"}, []),
+    ("/residents/42/reset-auth", {"reason": "password_changed"}, []),
+])
+def test_portal_account_changes_end_active_dialog(resident_operator, path, data, bindings) -> None:
+    dialog_id = _request_resident_dialog()["id"]
+    reply = operator_chat.add_message(dialog_id, "operator", "Старый ответ", user_id=resident_operator)
+    client = _client("admin")
+    response = client.post(path, data={"csrf_token": _csrf(client), **data})
+
+    assert response.status_code == 302
+    assert _bound(42) == bindings
+    assert operator_chat.get_open_dialog_for_chat(42) is None
+    history = operator_chat.get_history_dialog(dialog_id)
+    assert history["status"] == "closed"
+    assert history["closed_at"]
+    assert history["closed_by"] == db.get_user("admin-res")["id"]
+    assert operator_chat.get_outbox_item_for_message(reply["id"])["next_retry_at"] is None
+    assert operator_chat.get_outbox_item_for_message(reply["id"])["status"] == "failed"
+    assert not operator_chat.retry_message(reply["id"], resident_operator)
+    assert not operator_chat.rate_dialog(42, dialog_id, 5)
+    with pytest.raises(ValueError, match="Диалог не активен"):
+        operator_chat.add_message(dialog_id, "client", "Новое сообщение")
+
+    terminal = operator_chat.ensure_terminal_notification(42)
+    assert terminal["event_key"] == f"dialog:{dialog_id}:account_changed"
+    assert operator_chat.terminal_notification_owned(42)
+    assert json.loads(terminal["buttons_json"])[0][0]["payload"] == "main_menu"
+    assert operator_chat.get_open_dialog_for_chat(42) is None
+
+
+def test_bot_unlink_closes_only_its_active_dialog(resident_operator) -> None:
+    dialog = _request_resident_dialog()
+    waiting = operator_chat.request_dialog(77, profile=None, faq_context=None, ai_messages=[])
+    bot._get_state(42)["state"] = bot.S.OPERATOR_CHAT
+
+    with (
+        patch.object(bot, "_ack_callback"),
+        patch.object(bot, "send_buttons"),
+        patch.object(bot, "send_main_menu"),
+    ):
+        bot.handle_callback(_callback(42, "account_unlink_yes:100001"))
+
+    assert _bound(42) == ["300003"]
+    assert bot._get_state(42)["state"] == bot.S.MENU
+    assert operator_chat.get_history_dialog(dialog["id"])["status"] == "closed"
+    assert operator_chat.get_open_dialog_for_chat(77)["id"] == waiting["id"]
+    assert _request_resident_dialog(ls="300003")["id"] != dialog["id"]
+
+
+def test_unlink_cancels_waiting_dialog_and_refuses_a_stale_profile(resident_operator) -> None:
+    operator_chat.request_dialog(77, profile=None, faq_context=None, ai_messages=[])
+    dialog = _request_resident_dialog()
+    assert dialog["status"] == "waiting"
+
+    assert db.unlink_bot_user_account(42, "100001")
+
+    assert operator_chat.get_history_dialog(dialog["id"])["status"] == "cancelled"
+    assert operator_chat.queue_position(dialog["id"]) is None
+    assert _request_resident_dialog()["status"] == "account_changed"
+    assert operator_chat.get_open_dialog_for_chat(42) is None
+
+
+def test_failed_account_changes_keep_dialog_open(resident_operator) -> None:
+    dialog = _request_resident_dialog()
+    with pytest.raises(ValueError, match="не найден в справочнике"):
+        db.admin_replace_bot_user_account(42, "100001", "999999", actor_user_id=None, actor_name=None)
+    assert not db.self_unlink_bot_user_account(42, "200002")
+    assert not db.unlink_bot_user_account(42, "200002")
+
+    assert operator_chat.get_open_dialog_for_chat(42)["id"] == dialog["id"]
+    assert _bound(42) == ["100001", "300003"]
+
+
+def test_account_change_waits_for_live_delivery_then_closes(resident_operator) -> None:
+    dialog_id = _request_resident_dialog()["id"]
+    operator_chat.deliver_outbox(lambda _item: (True, None))
+    operator_chat.add_message(dialog_id, "operator", "Старый ответ", user_id=resident_operator)
+    client = _client("admin")
+    token = _csrf(client)
+
+    def try_change_during_send(_item):
+        response = client.post(
+            "/accounts/unlink",
+            data={"csrf_token": token, "chat_id": "42", "ls": "100001"},
+            follow_redirects=True,
+        )
+        assert "Повторите действие через несколько секунд" in response.text
+        assert _bound(42) == ["100001", "300003"]
+        assert operator_chat.get_open_dialog_for_chat(42)["id"] == dialog_id
+        assert db.list_bot_user_account_events(42) == []
+        return True, None
+
+    [delivery] = operator_chat.deliver_outbox(try_change_during_send)
+    assert delivery["status"] == "delivered"
+    response = client.post(
+        "/accounts/unlink",
+        data={"csrf_token": token, "chat_id": "42", "ls": "100001"},
+        follow_redirects=True,
+    )
+    assert "Привязка удалена" in response.text
+    assert operator_chat.get_open_dialog_for_chat(42) is None
+    assert _bound(42) == ["300003"]

@@ -2543,6 +2543,8 @@ def unlink_bot_user_account(chat_id: int, ls: str) -> bool:
             "UPDATE bot_users SET ls=?, authorized_1c=? WHERE chat_id=?",
             (replacement["ls"] if replacement else None, 1 if replacement else 0, chat_id),
         )
+        if cursor.rowcount:
+            _close_operator_dialog_for_account_change(conn, chat_id)
         conn.commit()
         return cursor.rowcount > 0
     finally:
@@ -2747,6 +2749,14 @@ def _sync_last_used_ls(conn: sqlite3.Connection, chat_id: int) -> None:
     )
 
 
+def _close_operator_dialog_for_account_change(
+    conn: sqlite3.Connection, chat_id: int, actor_user_id: int | None = None,
+) -> None:
+    from rso_bot import operator_chat
+
+    operator_chat.close_for_account_change(conn, chat_id, actor_user_id=actor_user_id)
+
+
 def admin_replace_bot_user_account(
     chat_id: int, old_ls: str, new_ls: str, *, actor_user_id: int | None,
     actor_name: str | None, comment: str | None = None, notify: bool = True,
@@ -2785,6 +2795,7 @@ def admin_replace_bot_user_account(
             (normalized_new, chat_id, old),
         )
         _sync_last_used_ls(conn, chat_id)
+        _close_operator_dialog_for_account_change(conn, chat_id, actor_user_id)
         event_id = _insert_account_event(
             conn, chat_id=chat_id, event_type="ls_replaced", reason="ls_changed",
             old_ls=old, new_ls=normalized_new, comment=normalized_comment,
@@ -2820,6 +2831,7 @@ def admin_unlink_bot_user_account(
             "DELETE FROM bot_user_accounts WHERE chat_id=? AND ls=?", (chat_id, target)
         )
         _sync_last_used_ls(conn, chat_id)
+        _close_operator_dialog_for_account_change(conn, chat_id, actor_user_id)
         event_id = _insert_account_event(
             conn, chat_id=chat_id, event_type="ls_unlinked", reason="ls_changed",
             old_ls=target, new_ls=None, comment=normalized_comment,
@@ -2861,6 +2873,7 @@ def admin_reset_bot_user_auth(
             "UPDATE bot_users SET ls=NULL, fio=NULL, authorized_1c=0 WHERE chat_id=?",
             (chat_id,),
         )
+        _close_operator_dialog_for_account_change(conn, chat_id, actor_user_id)
         event_id = _insert_account_event(
             conn, chat_id=chat_id, event_type="auth_reset", reason=reason,
             old_ls=", ".join(bound), new_ls=None, comment=normalized_comment,
@@ -2896,6 +2909,7 @@ def self_unlink_bot_user_account(chat_id: int, ls: str) -> bool:
             "DELETE FROM bot_user_accounts WHERE chat_id=? AND ls=?", (chat_id, target)
         )
         _sync_last_used_ls(conn, chat_id)
+        _close_operator_dialog_for_account_change(conn, chat_id)
         _insert_account_event(
             conn, chat_id=chat_id, event_type="self_unlink", reason="self_service",
             old_ls=target, new_ls=None, comment=None, actor_user_id=None,

@@ -377,6 +377,38 @@ def _supersede_dialog_events_locked(conn: Any, dialog_id: int, reason: str) -> N
     )
 
 
+def close_for_account_change(
+    conn: sqlite3.Connection, chat_id: int, *, actor_user_id: int | None = None,
+) -> None:
+    """End the chat's operator flow inside the caller's account transaction."""
+    row = conn.execute(
+        "SELECT id,status FROM operator_dialogs WHERE chat_id=? AND status IN ('waiting','active')",
+        (chat_id,),
+    ).fetchone()
+    if not row:
+        return
+    dialog_id = row["id"]
+    now = utc_now()
+    reason = "superseded_by_account_change"
+    if not _supersede_operator_delivery_locked(conn, dialog_id, reason, now):
+        raise DeliveryInProgressError(
+            "Сообщение из диалога с оператором сейчас отправляется. Повторите действие через несколько секунд."
+        )
+    _supersede_dialog_events_locked(conn, dialog_id, reason)
+    conn.execute(
+        """UPDATE operator_dialogs SET status=?,closed_at=?,
+           closed_by=(SELECT id FROM users WHERE id=?) WHERE id=?""",
+        ("closed" if row["status"] == "active" else "cancelled", _iso(now), actor_user_id, dialog_id),
+    )
+    _enqueue_outbox_locked(
+        conn, event_key=f"dialog:{dialog_id}:account_changed", dialog_id=dialog_id,
+        chat_id=chat_id, kind="buttons",
+        body="Диалог с оператором завершён из-за изменения привязки лицевых счетов. "
+             "При необходимости начните новый диалог.",
+        buttons=_main_menu_buttons(), now=now,
+    )
+
+
 def transfer_all_dialogs(user_id: int, now: datetime | None = None) -> list[int]:
     """Atomically end a shift and return all assigned dialogs to FIFO."""
     now = now or utc_now()
@@ -440,6 +472,7 @@ def request_dialog(
     faq_context: str | None,
     ai_messages: list[dict[str, str]],
     now: datetime | None = None,
+    verify_account_binding: bool = False,
 ) -> dict[str, Any]:
     now = now or utc_now()
     settings = get_settings()
@@ -469,6 +502,10 @@ def request_dialog(
         ).fetchone()
         if existing:
             return dict(existing)
+        if verify_account_binding and authenticated and not conn.execute(
+            "SELECT 1 FROM bot_user_accounts WHERE chat_id=? AND ls=?", (chat_id, profile["ls"]),
+        ).fetchone():
+            return {"status": "account_changed"}
         operator_id = _choose_operator(conn, settings, now)
         status = "active" if operator_id else "waiting"
         queue_seq = None
@@ -659,7 +696,7 @@ def terminal_notification_owned(chat_id: int) -> bool:
             row = conn.execute(
                 """SELECT status,next_retry_at FROM operator_outbox
                    WHERE dialog_id=? AND kind='buttons' AND message_id IS NULL
-                     AND (event_key=? OR event_key=? OR event_key=? OR event_key=?
+                     AND (event_key=? OR event_key=? OR event_key=? OR event_key=? OR event_key=?
                           OR event_key LIKE 'report:%:closed')
                    ORDER BY id DESC LIMIT 1""",
                 (
@@ -667,6 +704,7 @@ def terminal_notification_owned(chat_id: int) -> bool:
                     f"dialog:{dialog['id']}:timed_out",
                     f"dialog:{dialog['id']}:cancelled_by_client",
                     f"dialog:{dialog['id']}:waiting_timeout",
+                    f"dialog:{dialog['id']}:account_changed",
                 ),
             ).fetchone()
     except sqlite3.OperationalError:
@@ -693,7 +731,7 @@ def ensure_terminal_notification(chat_id: int, now: datetime | None = None) -> d
         existing = conn.execute(
             """SELECT * FROM operator_outbox WHERE dialog_id=? AND kind='buttons'
                AND message_id IS NULL
-               AND (event_key=? OR event_key=? OR event_key=? OR event_key=?
+               AND (event_key=? OR event_key=? OR event_key=? OR event_key=? OR event_key=?
                     OR event_key LIKE 'report:%:closed')
                ORDER BY id DESC LIMIT 1""",
             (
@@ -701,6 +739,7 @@ def ensure_terminal_notification(chat_id: int, now: datetime | None = None) -> d
                 f"dialog:{dialog['id']}:timed_out",
                 f"dialog:{dialog['id']}:cancelled_by_client",
                 f"dialog:{dialog['id']}:waiting_timeout",
+                f"dialog:{dialog['id']}:account_changed",
             ),
         ).fetchone()
         if existing:
@@ -923,7 +962,11 @@ def rate_dialog(chat_id: int, dialog_id: int, rating: int, now: datetime | None 
     with _connection() as conn:
         cur = conn.execute(
             """UPDATE operator_dialogs SET rating=?,rated_at=?
-               WHERE id=? AND chat_id=? AND status IN ('closed','timed_out') AND rating IS NULL""",
+               WHERE id=? AND chat_id=? AND status IN ('closed','timed_out') AND rating IS NULL
+                 AND NOT EXISTS (
+                     SELECT 1 FROM operator_outbox WHERE dialog_id=operator_dialogs.id
+                         AND event_key='dialog:' || operator_dialogs.id || ':account_changed'
+                 )""",
             (rating, _iso(now), dialog_id, chat_id),
         )
     return bool(cur.rowcount)

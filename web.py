@@ -925,6 +925,8 @@ def account_unlink():
             chat_id, ls, actor_user_id=actor["id"], actor_name=actor["name"],
             notify=False,
         )
+    except operator_chat.DeliveryInProgressError as exc:
+        flash(str(exc), "error")
     except ValueError:
         flash("Привязка уже отсутствует", "error")
     except sqlite3.DatabaseError:
