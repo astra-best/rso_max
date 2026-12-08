@@ -219,7 +219,8 @@ docker compose --profile bot up -d bot
 | `ENABLE_1C_INTEGRATION` | Включает фоновую интеграцию с 1С |
 | `INTEGRATION_1C_MOCK` | Локальная имитация 1С; запрещена в production |
 | `INTEGRATION_1C_BASE_URL` | Базовый HTTPS URL HTTP-сервиса 1С |
-| `INTEGRATION_1C_AUTH_TOKEN` | Общий Bearer-токен приложения и 1С |
+| `INTEGRATION_1C_USERNAME` | Логин сервисной учётной записи 1С для Basic Auth |
+| `INTEGRATION_1C_PASSWORD` | Пароль сервисной учётной записи 1С для Basic Auth |
 | `YANDEXGPT_API_KEY` | API-ключ YandexGPT |
 | `YANDEXGPT_FOLDER_ID` | Идентификатор каталога Yandex Cloud |
 | `OPERATOR_CHAT_IMAGE_DIR` | Закрытый каталог изображений операторского чата |

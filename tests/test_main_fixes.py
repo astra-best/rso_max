@@ -401,7 +401,7 @@ def test_upload_rejects_excel_without_importing(clean_db, monkeypatch):
         assert session["_flashes"][-1][0] == "error"
 
 
-def test_upload_page_advertises_only_json_text_files(clean_db):
+def test_upload_page_advertises_json_file_types_and_actions(clean_db):
     import web
 
     ok, _ = db.create_user("page-admin", "initial-password", "Admin", "admin")
@@ -414,12 +414,51 @@ def test_upload_page_advertises_only_json_text_files(clean_db):
     response = client.get("/upload")
     assert response.status_code == 200
     assert web.app.config["MAX_CONTENT_LENGTH"] == web.MAX_CONTENT_LENGTH
-    assert b'accept=".txt"' in response.data
+    assert b'accept=".txt,.json"' in response.data
     assert b".xlsx" not in response.data
     assert "Импорт выгрузки 1С".encode() in response.data
-    assert "Показания из файла не создаются".encode() in response.data
-    assert b">TXT</div>" in response.data
+    assert "предыдущее показание тарифной зоны".encode() in response.data
+    assert "Поддерживаемые форматы — .txt и .json".encode() in response.data
+    check_label = "Предварительная проверка файла".encode()
+    import_label = "Загрузить и импортировать".encode()
+    assert response.data.index(check_label) < response.data.index(import_label)
     assert b"??" not in response.data
+
+
+def test_upload_previews_and_then_imports_json_as_separate_actions(clean_db):
+    import web
+
+    ok, _ = db.create_user("preview-admin", "initial-password", "Admin", "admin")
+    assert ok
+    client = web.app.test_client()
+    client.post(
+        "/login",
+        data={"username": "preview-admin", "password": "initial-password"},
+    )
+    payload = (
+        '[{"PersonalAccount": "990-1", "PersonalAccountID": '
+        '"10000000-0000-4000-8000-000000000001", "MeteringPoints": []}, null,'
+        '{"PersonalAccount": "990-2", "PersonalAccountID": "10000000-0000-4000-8000-000000000002"},'
+        '{"PersonalAccount": "990-2", "PersonalAccountID": "10000000-0000-4000-8000-000000000003"}]'
+    ).encode("utf-8-sig")
+
+    preview = client.post(
+        "/upload", data={"action": "check", "file": (io.BytesIO(payload), "initial.JSON")},
+    )
+    assert preview.status_code == 200
+    assert "Готово к импорту 1 из 4 записей ЛС".encode() in preview.data
+    assert b"<code>[2]</code>" in preview.data
+    assert b"<pre>3, 4</pre>" in preview.data
+    assert b"990-1" not in preview.data
+    assert b"990-2" not in preview.data
+    assert db.get_ls("990-1") is None
+
+    imported = client.post(
+        "/upload", data={"action": "import", "file": (io.BytesIO(payload), "initial.json")},
+    )
+    assert imported.status_code == 302
+    assert db.get_ls("990-1") is not None
+    assert db.get_ls("990-2") is None
 
 
 def test_bot_poll_heartbeat_is_written_atomically(tmp_path, monkeypatch):

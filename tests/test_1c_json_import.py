@@ -117,6 +117,69 @@ def account(
     }
 
 
+def test_preview_matches_import_and_reports_positions_without_file_values(json_db, caplog):
+    existing_id = guid("PREVIEW-EXISTING")
+    db.import_from_1c_json(json.dumps([account("990-1", existing_id)]))
+    readings = meter()["Scales"][0]["TariffZones"]
+    readings[0]["Reading"] = 0
+    readings[1]["Reading"] = 28.5
+    metering_device = meter()
+    metering_device["Scales"][0]["TariffZones"] = readings
+    payload = json.dumps([
+        account("990-2", guid("PREVIEW-2"), points=[point(meters=[metering_device])]),
+        account("990-3", guid("PREVIEW-3")),
+        account("990-4", guid("PREVIEW-4")),
+        account("990-4", guid("PREVIEW-5")),
+        account("990-5", existing_id),
+    ], ensure_ascii=False).encode("utf-8-sig")
+
+    preview = db.preview_1c_json(payload)
+
+    assert preview["account_records"] == 5
+    assert preview["summary"] == {
+        "accounts_imported": 2, "points_imported": 1, "meters_imported": 1,
+        "scales_imported": 1, "zones_imported": 2, "skipped": 3,
+    }
+    assert preview["duplicate_account_positions"] == [[3, 4]]
+    assert preview["duplicate_account_count"] == 2
+    assert [issue["position"] for issue in preview["issues"]] == ["[5]"]
+    assert "закреплён за другим лицевым счётом" in preview["issues"][0]["reason"]
+    assert not any(number in repr(preview) for number in ("990-", existing_id))
+    assert import_warnings(caplog) == []
+    assert table_count("licschet") == 1
+    assert table_count("metering_tariff_zones") == 0
+
+    assert db.import_from_1c_json(payload) == preview["summary"]
+    assert db.get_ls("990-1")["one_c_id"] == existing_id
+    assert db.get_ls("990-3") is not None
+    assert db.get_ls("990-4") is None
+    assert zone_readings() == {"Тариф 1": "0", "Тариф 2": "28.5"}
+    assert table_count("meter_readings") == 0
+
+
+def test_preview_reports_nested_errors_and_bounds_the_diagnostics(json_db, caplog):
+    payload = json.dumps([
+        account("990-1", guid("PREVIEW-1"), points=[
+            point(meters=[meter_with_reading("sensitive-example")]),
+        ]),
+        *[None] * 60,
+        account("990-2", guid("PREVIEW-2")),
+        account("990-2", guid("PREVIEW-3")),
+    ])
+
+    preview = db.preview_1c_json(payload)
+
+    assert preview["summary"]["skipped"] == 62
+    assert preview["duplicate_account_positions"] == [[62, 63]]
+    assert preview["warning_count"] == 1
+    assert len(preview["issues"]) == 50
+    assert preview["issues"][0]["position"] == "[1].MeteringPoints[1].Meters[1].Scales[1].TariffZones[1]"
+    assert "Reading" in preview["issues"][0]["reason"]
+    assert "sensitive-example" not in repr(preview)
+    assert import_warnings(caplog) == []
+    assert table_count("licschet") == 0
+
+
 def test_import_stores_nested_entities_and_skips_point_repeated_under_other_account(
     json_db, caplog
 ):
