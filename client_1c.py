@@ -13,13 +13,14 @@ import httpx
 
 from config import (
     INTEGRATION_1C_AUTH_TIMEOUT_SECONDS,
-    INTEGRATION_1C_AUTH_TOKEN,
     INTEGRATION_1C_BASE_URL,
     INTEGRATION_1C_CODE_MAX_ATTEMPTS,
     INTEGRATION_1C_CODE_TTL_MINUTES,
     INTEGRATION_1C_MOCK,
     INTEGRATION_1C_MOCK_CODE,
+    INTEGRATION_1C_PASSWORD,
     INTEGRATION_1C_SYNC_TIMEOUT_SECONDS,
+    INTEGRATION_1C_USERNAME,
 )
 
 log = logging.getLogger("rso.client_1c")
@@ -141,20 +142,31 @@ def _post_json(path: str, body, timeout: int) -> tuple[dict | list | None, str |
         log.error("1С-запрос %s не выполнен: отсутствует обязательная конфигурация", path)
         return None, "configuration_error"
 
+    url = _join_url(INTEGRATION_1C_BASE_URL, path)
+    auth = None
+    if INTEGRATION_1C_USERNAME or INTEGRATION_1C_PASSWORD:
+        if not INTEGRATION_1C_USERNAME or not INTEGRATION_1C_PASSWORD:
+            log.error("1С-запрос %s: для Basic Auth требуются логин и пароль", path)
+            return None, "configuration_error"
+        try:
+            base_url = httpx.URL(INTEGRATION_1C_BASE_URL)
+        except httpx.InvalidURL:
+            log.error("1С-запрос %s: некорректный базовый адрес", path)
+            return None, "configuration_error"
+        if base_url.scheme != "https" or not base_url.host or base_url.userinfo:
+            log.error("1С-запрос %s: для Basic Auth требуется HTTPS-адрес без учётных данных", path)
+            return None, "configuration_error"
+        auth = httpx.BasicAuth(INTEGRATION_1C_USERNAME, INTEGRATION_1C_PASSWORD)
+
     try:
-        headers = {}
-        # Временно без авторизации на стороне HTTP-сервиса 1С.
-        # Для возврата Bearer: headers["Authorization"] = f"Bearer {INTEGRATION_1C_AUTH_TOKEN}"
         if _contains_decimal(body):
-            headers["Content-Type"] = "application/json"
             response = httpx.post(
-                _join_url(INTEGRATION_1C_BASE_URL, path), headers=headers,
-                content=_encode_json(body), timeout=timeout,
+                url, headers={"Content-Type": "application/json"}, content=_encode_json(body),
+                auth=auth, follow_redirects=False, timeout=timeout,
             )
         else:
             response = httpx.post(
-                _join_url(INTEGRATION_1C_BASE_URL, path), headers=headers,
-                json=body, timeout=timeout,
+                url, json=body, auth=auth, follow_redirects=False, timeout=timeout,
             )
     except httpx.TimeoutException:
         log.warning("1С-запрос %s: timeout", path)

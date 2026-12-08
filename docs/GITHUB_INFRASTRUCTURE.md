@@ -145,7 +145,7 @@ Runtime-секреты приложения находятся **только н
 | `SECRET_KEY` | Серверный env-файл соответствующего контура |
 | `INTERNAL_API_TOKEN` | Серверный env-файл соответствующего контура |
 | `INTEGRATION_1C_BASE_URL` | Серверный env-файл соответствующего контура |
-| `INTEGRATION_1C_AUTH_TOKEN` | Серверный env-файл соответствующего контура |
+| `INTEGRATION_1C_USERNAME`, `INTEGRATION_1C_PASSWORD` | Серверный env-файл соответствующего контура |
 | `BOOTSTRAP_ADMIN_PASSWORD` | Только `.env.*.runtime`, временно до первого входа |
 
 У `test` и `prod` должны быть разные значения. После первого входа
