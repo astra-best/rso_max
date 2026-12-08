@@ -10,7 +10,7 @@
     .dropzone-text { font-size: 13px; color: var(--text); margin-bottom: 6px; }
     .dropzone-hint { font-size: 11px; color: var(--muted); }
     .dropzone-filename { font-size: 12px; color: var(--accent); margin-top: 10px; font-weight: 600; }
-    .upload-actions { display: flex; flex-wrap: wrap; gap: 12px; }
+    .upload-actions { display: grid; gap: 12px; }
     .upload-report { margin-bottom: 20px; }
     .upload-report code { overflow-wrap: anywhere; }
     .upload-report pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 16rem; overflow: auto; }
@@ -71,7 +71,7 @@
             {% endif %}
         {% endif %}
         {% if summary.accounts_imported %}
-            <p>Для загрузки выберите файл снова и нажмите «Импортировать данные».
+            <p>Для загрузки выберите файл снова и нажмите «Загрузить и импортировать».
                 Перед записью файл проверяется заново. В базу попадут записи, прошедшие проверку.</p>
         {% else %}
             <p>В файле нет записей ЛС, готовых к импорту.</p>
@@ -86,15 +86,16 @@
         <form method="POST" enctype="multipart/form-data">
             <div class="dropzone" id="dropzone">
                 <input type="file" name="file" id="fileInput" accept=".txt,.json"
-                    aria-label="Файл выгрузки 1С" required onchange="onFileSelected(this)">
+                    aria-label="Файл выгрузки 1С" aria-describedby="upload-file-formats"
+                    required onchange="onFileSelected(this)">
                 <div class="dropzone-icon" aria-hidden="true">JSON</div>
                 <div class="dropzone-text">Перетащите файл или нажмите для выбора</div>
-                <div class="dropzone-hint">.txt или .json в кодировке UTF-8</div>
+                <div class="dropzone-hint" id="upload-file-formats">Поддерживаемые форматы — .txt и .json с выгрузкой 1С в кодировке UTF-8</div>
                 <div class="dropzone-filename" id="filename"></div>
             </div>
             <div class="upload-actions">
-                <button type="submit" name="action" value="check" class="btn btn-secondary">Проверить файл</button>
-                <button type="submit" name="action" value="import" class="btn btn-primary">Импортировать данные</button>
+                <button type="submit" name="action" value="check" class="btn btn-secondary">Предварительная проверка файла</button>
+                <button type="submit" name="action" value="import" class="btn btn-primary">Загрузить и импортировать</button>
             </div>
         </form>
     </div>
