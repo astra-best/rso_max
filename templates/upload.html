@@ -10,9 +10,10 @@
     .dropzone-text { font-size: 13px; color: var(--text); margin-bottom: 6px; }
     .dropzone-hint { font-size: 11px; color: var(--muted); }
     .dropzone-filename { font-size: 12px; color: var(--accent); margin-top: 10px; font-weight: 600; }
-    .btn-upload { width: 100%; padding: 14px; background: linear-gradient(135deg, var(--accent), var(--accent2)); border: none; border-radius: 8px; font-family: 'Unbounded', sans-serif; font-size: 12px; font-weight: 700; color: #000; cursor: pointer; letter-spacing: 0.05em; transition: opacity 0.15s; }
-    .btn-upload:hover { opacity: 0.9; }
-    .btn-upload:disabled { opacity: 0.4; cursor: not-allowed; }
+    .upload-actions { display: flex; flex-wrap: wrap; gap: 12px; }
+    .upload-report { margin-bottom: 20px; }
+    .upload-report code { overflow-wrap: anywhere; }
+    .upload-report pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 16rem; overflow: auto; }
 </style>
 {% endblock %}
 
@@ -26,23 +27,75 @@
 {% endwith %}
 
 <div class="alert alert-warning">
-    Импорт принимает UTF-8 JSON-массив из 1С в файле .txt. Данные лицевых счетов,
-    точек учёта, приборов, шкал и тарифных зон дополняются без удаления отсутствующих
-    записей. Показания из файла не создаются.
+    Выберите файл .txt или .json с массивом JSON из 1С в кодировке UTF-8.
+    Импорт добавляет и обновляет лицевые счета, точки учёта, приборы, шкалы и тарифные
+    зоны, сохраняя записи, отсутствующие в файле. Значение <code>Reading</code>
+    сохраняется как предыдущее показание тарифной зоны. Новые показания от жителей
+    при импорте не создаются.
 </div>
+
+{% if preview is defined %}
+<section class="card upload-report" aria-labelledby="upload-report-title">
+    <div class="card-header"><strong id="upload-report-title">Результат проверки файла</strong></div>
+    <div class="card-body">
+        {% set summary = preview.summary %}
+        <p>Проверка завершена. Данные в базе не изменились.</p>
+        <p>Готово к импорту {{ summary.accounts_imported }} из {{ preview.account_records }} записей ЛС.
+            Точек учёта {{ summary.points_imported }}, приборов {{ summary.meters_imported }},
+            шкал {{ summary.scales_imported }}, тарифных зон {{ summary.zones_imported }}.</p>
+        {% if summary.skipped or preview.warning_count %}
+            <p>Пропущено элементов {{ summary.skipped }}, уточнений {{ preview.warning_count }}.
+                Позиции отсчитываются с 1 в каждом массиве JSON.</p>
+        {% endif %}
+        {% if preview.duplicate_account_positions %}
+            <details>
+                <summary>Повторяются номера {{ preview.duplicate_account_positions|length }} ЛС.
+                    Пропущено записей {{ preview.duplicate_account_count }}.</summary>
+                <p>На каждой строке указаны позиции записей с одним и тем же номером ЛС.</p>
+                <pre>{{ preview.duplicate_account_positions|map('join', ', ')|join('\n') }}</pre>
+            </details>
+        {% endif %}
+        {% if preview.issues %}
+            <table class="table table-sm">
+                <thead>
+                    <tr><th scope="col">Позиция</th><th scope="col">Результат</th><th scope="col">Причина</th></tr>
+                </thead>
+                <tbody>
+                    {% for issue in preview.issues %}
+                    <tr><td><code>{{ issue.position }}</code></td><td>{{ issue.kind }}</td><td>{{ issue.reason }}</td></tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+            {% if preview.issues|length < summary.skipped + preview.warning_count - preview.duplicate_account_count %}
+                <p>Показаны первые {{ preview.issues|length }} остальных замечаний.</p>
+            {% endif %}
+        {% endif %}
+        {% if summary.accounts_imported %}
+            <p>Для загрузки выберите файл снова и нажмите «Импортировать данные».
+                Перед записью файл проверяется заново. В базу попадут записи, прошедшие проверку.</p>
+        {% else %}
+            <p>В файле нет записей ЛС, готовых к импорту.</p>
+        {% endif %}
+    </div>
+</section>
+{% endif %}
 
 <div class="card">
     <div class="card-header"><strong>Загрузить JSON из 1С</strong></div>
     <div class="card-body">
-        <form method="POST" enctype="multipart/form-data" id="uploadForm">
+        <form method="POST" enctype="multipart/form-data">
             <div class="dropzone" id="dropzone">
-                <input type="file" name="file" id="fileInput" accept=".txt" onchange="onFileSelected(this)">
-                <div class="dropzone-icon" aria-hidden="true">TXT</div>
+                <input type="file" name="file" id="fileInput" accept=".txt,.json"
+                    aria-label="Файл выгрузки 1С" required onchange="onFileSelected(this)">
+                <div class="dropzone-icon" aria-hidden="true">JSON</div>
                 <div class="dropzone-text">Перетащите файл или нажмите для выбора</div>
-                <div class="dropzone-hint">Формат: .txt (UTF-8 JSON)</div>
+                <div class="dropzone-hint">.txt или .json в кодировке UTF-8</div>
                 <div class="dropzone-filename" id="filename"></div>
             </div>
-            <button type="submit" class="btn-upload" id="uploadBtn" disabled>Загрузить и импортировать</button>
+            <div class="upload-actions">
+                <button type="submit" name="action" value="check" class="btn btn-secondary">Проверить файл</button>
+                <button type="submit" name="action" value="import" class="btn btn-primary">Импортировать данные</button>
+            </div>
         </form>
     </div>
 </div>
@@ -51,15 +104,8 @@
 {% block scripts %}
 <script>
     function onFileSelected(input) {
-        const btn = document.getElementById('uploadBtn');
         const fname = document.getElementById('filename');
-        if (input.files.length > 0) {
-            fname.textContent = input.files[0].name;
-            btn.disabled = false;
-        } else {
-            fname.textContent = '';
-            btn.disabled = true;
-        }
+        fname.textContent = input.files.length > 0 ? input.files[0].name : '';
     }
     const dz = document.getElementById('dropzone');
     dz.addEventListener('dragover', e => { e.preventDefault(); dz.classList.add('drag-over'); });
