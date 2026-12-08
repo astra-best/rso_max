@@ -8,6 +8,8 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from unittest.mock import patch
 
+import httpx
+
 
 class FrozenClock:
     def __init__(self) -> None:
@@ -24,6 +26,8 @@ class Client1CTests(unittest.TestCase):
             "INTEGRATION_1C_MOCK": "true",
             "INTEGRATION_1C_BASE_URL": "https://example.invalid/publication/hs/max/",
             "INTEGRATION_1C_AUTH_TOKEN": "test-secret-token",
+            "INTEGRATION_1C_USERNAME": "",
+            "INTEGRATION_1C_PASSWORD": "",
             "INTEGRATION_1C_AUTH_TIMEOUT_SECONDS": "5",
             "INTEGRATION_1C_SYNC_TIMEOUT_SECONDS": "60",
             "INTEGRATION_1C_MOCK_CODE": "000000",
@@ -59,9 +63,59 @@ class Client1CTests(unittest.TestCase):
         self.assertIsNone(error)
         self.assertEqual(data, {"status": "ok"})
         _, kwargs = post.call_args
-        self.assertNotIn("Authorization", kwargs["headers"])
+        self.assertIsNone(kwargs["auth"])
         self.assertEqual(kwargs["timeout"], 5)
         self.assertEqual(kwargs["json"], {"ls": "100001", "chat_id": 42})
+
+    def test_basic_auth_reaches_all_four_methods_without_following_redirects(self) -> None:
+        with patch.dict(os.environ, {
+            "INTEGRATION_1C_MOCK": "false",
+            "INTEGRATION_1C_USERNAME": "svc",
+            "INTEGRATION_1C_PASSWORD": "fake:pass",
+        }):
+            client = self._module()
+
+        requests = []
+
+        def capture(request):
+            requests.append(request)
+            return httpx.Response(307, headers={"Location": "https://other.invalid"})
+
+        with httpx.Client(transport=httpx.MockTransport(capture)) as transport_client:
+            with patch.object(client.httpx, "post", wraps=transport_client.post):
+                client.request_auth_code("100001", 42)
+                client.verify_auth_code("100001", 42, "000000")
+                client.send_tasks([{"Value": Decimal("12.34")}])
+                client.sync_task_statuses(["task-1"])
+
+        self.assertEqual(
+            [request.url.path for request in requests],
+            ["/publication/hs/max/" + suffix for suffix in (
+                "auth/request-code", "auth/verify-code", "RegistrationMetersValue",
+                "MetersValueStatus",
+            )],
+        )
+        for request in requests:
+            self.assertEqual(request.headers["Authorization"], "Basic c3ZjOmZha2U6cGFzcw==")
+        self.assertIn(b'"Value": 12.34', requests[2].content)
+
+    def test_invalid_basic_auth_configuration_does_not_send_requests(self) -> None:
+        for username, password, url in (
+            ("svc", "", "https://example.invalid"),
+            ("", "fake", "https://example.invalid"),
+            ("svc", "fake", "http://example.invalid"),
+            ("svc", "fake", "https://user:other@example.invalid"),
+        ):
+            with self.subTest(username=username, url=url), patch.dict(os.environ, {
+                "INTEGRATION_1C_MOCK": "false",
+                "INTEGRATION_1C_USERNAME": username,
+                "INTEGRATION_1C_PASSWORD": password,
+                "INTEGRATION_1C_BASE_URL": url,
+            }):
+                client = self._module()
+                with patch.object(client.httpx, "post") as post:
+                    self.assertEqual(client.request_auth_code("100001", 42), (None, "configuration_error"))
+                post.assert_not_called()
 
     def test_send_tasks_posts_root_array_to_registration_method(self) -> None:
         client = self._module()

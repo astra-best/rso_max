@@ -63,7 +63,8 @@ class LocalIntegrationE2ETests(unittest.TestCase):
             patch.object(sync_1c, "ENABLE_1C_INTEGRATION", True),
             patch.object(client_1c, "INTEGRATION_1C_MOCK", False),
             patch.object(client_1c, "INTEGRATION_1C_BASE_URL", "https://one-c.invalid/api"),
-            patch.object(client_1c, "INTEGRATION_1C_AUTH_TOKEN", "test-token"),
+            patch.object(client_1c, "INTEGRATION_1C_USERNAME", ""),
+            patch.object(client_1c, "INTEGRATION_1C_PASSWORD", ""),
             patch.object(client_1c.httpx, "post", side_effect=post),
         ):
             self.assertEqual(sync_1c.sync_1c_job(), "success")
