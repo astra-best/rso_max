@@ -818,12 +818,15 @@ def upload_page():
 @app.route("/upload", methods=["POST"])
 @admin_required
 def upload_file():
+    action = request.form.get("action", "import")
+    if action not in {"check", "import"}:
+        abort(400)
     if "file" not in request.files:
         flash("Файл не выбран", "error")
         return redirect(url_for("upload_page"))
     file = request.files["file"]
-    if not file.filename or not file.filename.lower().endswith(".txt"):
-        flash("Допускается только .txt с JSON", "error")
+    if not file.filename or not file.filename.lower().endswith((".txt", ".json")):
+        flash("Допускаются файлы .txt и .json с выгрузкой 1С", "error")
         return redirect(url_for("upload_page"))
 
     try:
@@ -834,10 +837,19 @@ def upload_file():
                 "error",
             )
             return redirect(url_for("upload_page"))
+        if action == "check":
+            preview = db.preview_1c_json(payload)
+            return render_template("upload.html", user=session["user"], preview=preview)
         result = db.import_from_1c_json(payload)
     except Exception as exc:
-        log.exception("Ошибка импорта JSON из 1С")
-        flash(f"Ошибка импорта: {exc}", "error")
+        if action == "check" and isinstance(exc, ValueError):
+            flash(f"Ошибка проверки файла: {exc}", "error")
+        elif action == "check":
+            log.error("Не удалось проверить JSON из 1С")
+            flash("Не удалось проверить файл. Повторите попытку.", "error")
+        else:
+            log.exception("Ошибка импорта JSON из 1С")
+            flash(f"Ошибка импорта: {exc}", "error")
         return redirect(url_for("upload_page"))
 
     flash(

@@ -3050,7 +3050,9 @@ def _json_text_fields(source: dict, *labels: str) -> tuple[dict, str | None]:
     return values, None
 
 
-def _json_zone_reading(zone: dict, path: str, number: str) -> str | None:
+def _json_zone_reading(
+    zone: dict, path: str, number: str, skips: "_OneCJsonSkips",
+) -> str | None:
     """Показание тарифной зоны из поля Reading: нормализованная строка или None.
 
     Отсутствующее поле и null — «показания нет» без предупреждения. Любое
@@ -3063,10 +3065,8 @@ def _json_zone_reading(zone: dict, path: str, number: str) -> str | None:
         return None
     reading = json_reading(raw)
     if reading is None:
-        log.warning(
-            "Импорт JSON 1С: %s: некорректное значение Reading, показание не записано; "
-            "ЛС=%r",
-            path, number,
+        skips.warn(
+            path, "некорректное значение Reading, показание пропущено", ЛС=number,
         )
     return reading
 
@@ -3090,20 +3090,39 @@ def _load_1c_json(payload: str | bytes) -> list:
 
 
 class _OneCJsonSkips:
-    """Counts skipped JSON elements and logs each one without file content."""
+    """Count skips and either log diagnostics or collect safe preview entries."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, preview: bool = False) -> None:
+        self.preview = preview
         self.count = 0
+        self.warning_count = 0
+        self.issues: list[dict[str, str]] = []
+        self.duplicate_account_positions: list[list[int]] = []
 
-    def skip(self, path: str, reason: str, **ids) -> None:
+    def skip(self, path: str, reason: str, *, preview_entry: bool = True, **ids) -> None:
         self.count += 1
+        if preview_entry or not self.preview:
+            self._report(path, reason, "Пропуск", **ids)
+
+    def warn(self, path: str, reason: str, **ids) -> None:
+        self.warning_count += 1
+        self._report(path, reason, "Уточнение", **ids)
+
+    def _report(self, path: str, reason: str, kind: str, **ids) -> None:
+        if self.preview:
+            if len(self.issues) < 50:
+                # Preview paths contain 1-based positions for each JSON array.
+                position = re.sub(r"\[(\d+)\]", lambda match: f"[{int(match[1]) + 1}]", path)
+                self.issues.append({"position": position, "reason": reason, "kind": kind})
+            return
         # repr() экранирует переводы строк и управляющие символы из выгрузки.
         details = ", ".join(
             f"{key}={str(value)[:_ONE_C_LOG_VALUE_MAX_LENGTH]!r}"
             for key, value in ids.items() if value
         )
         log.warning(
-            "Импорт JSON 1С: пропущен элемент %s: %s%s",
+            "Импорт JSON 1С: %s%s: %s%s",
+            "пропущен элемент " if kind == "Пропуск" else "",
             path, reason, f" ({details})" if details else "",
         )
 
@@ -3118,11 +3137,11 @@ def _json_list(value, path: str, label: str, skips: _OneCJsonSkips, **ids) -> li
     return value
 
 
-# Идентичные ЛС пропускаются, возможно нужно будет изменить
-def _duplicate_1c_account_numbers(records: list) -> set[str]:
-    """Return normalized ЛС numbers occurring more than once in the file."""
-    counts: dict[str, int] = {}
-    for record in records:
+def _duplicate_1c_account_rows(records: list) -> dict[str, list[int]]:
+    """Map each repeated normalized ЛС number to its 1-based positions."""
+    first_positions: dict[str, int] = {}
+    duplicates: dict[str, list[int]] = {}
+    for position, record in enumerate(records, 1):
         if not isinstance(record, dict):
             continue
         raw_number = record.get("PersonalAccount")
@@ -3132,20 +3151,23 @@ def _duplicate_1c_account_numbers(records: list) -> set[str]:
             number = normalize_lschet_number(raw_number)
         except ValueError:
             continue
-        counts[number] = counts.get(number, 0) + 1
-    return {number for number, count in counts.items() if count > 1}
+        first_position = first_positions.setdefault(number, position)
+        if first_position != position:
+            duplicates.setdefault(number, [first_position]).append(position)
+    return duplicates
 
 
-def _prepare_1c_json(records: list, account_conflicts=None) -> tuple[list[dict], int]:
+def _prepare_1c_json(records: list, account_conflicts, skips: _OneCJsonSkips) -> list[dict]:
     """Validate parsed 1C records, skipping bad elements with their subtree.
 
     ``account_conflicts(one_c_id, number)`` reports a PersonalAccountID that
     the database already binds to another account number. ФИО и адрес в
     выгрузке 1С отсутствуют и не читаются.
     """
-    skips = _OneCJsonSkips()
     prepared = []
-    duplicate_numbers = _duplicate_1c_account_numbers(records)
+    duplicate_rows = _duplicate_1c_account_rows(records)
+    if skips.preview:
+        skips.duplicate_account_positions = list(duplicate_rows.values())
     seen_account_ids = set()
     seen_point_ids = set()
     seen_meter_ids = set()
@@ -3175,10 +3197,10 @@ def _prepare_1c_json(records: list, account_conflicts=None) -> tuple[list[dict],
                 ЛС=raw_number, PersonalAccountID=account_id,
             )
             continue
-        if number in duplicate_numbers:
+        if number in duplicate_rows:
             skips.skip(
                 path, "номер ЛС повторяется в выгрузке, пропущены все вхождения",
-                ЛС=number, PersonalAccountID=account_id,
+                preview_entry=False, ЛС=number, PersonalAccountID=account_id,
             )
             continue
         if account_id_error:
@@ -3190,7 +3212,7 @@ def _prepare_1c_json(records: list, account_conflicts=None) -> tuple[list[dict],
                 ЛС=number, PersonalAccountID=account_id,
             )
             continue
-        if account_conflicts and account_conflicts(account_id, number):
+        if account_conflicts(account_id, number):
             skips.skip(
                 path, "PersonalAccountID уже закреплён за другим лицевым счётом",
                 ЛС=number, PersonalAccountID=account_id,
@@ -3204,10 +3226,8 @@ def _prepare_1c_json(records: list, account_conflicts=None) -> tuple[list[dict],
             room_key_id = room_key_id.lower()
         else:
             if room_key_id is not None:
-                log.warning(
-                    "Импорт JSON 1С: %s: RoomKeyID не в формате GUID, записана пустая ссылка; "
-                    "ЛС=%r",
-                    path, number,
+                skips.warn(
+                    path, "RoomKeyID не в формате GUID, используется пустая ссылка", ЛС=number,
                 )
             room_key_id = _EMPTY_1C_GUID
         seen_account_ids.add(account_id)
@@ -3342,7 +3362,7 @@ def _prepare_1c_json(records: list, account_conflicts=None) -> tuple[list[dict],
                         zone_items.append({
                             "one_c_id": zone_id,
                             "name": zone_fields["TariffZone"],
-                            "reading": _json_zone_reading(zone, zone_path, number),
+                            "reading": _json_zone_reading(zone, zone_path, number, skips),
                         })
                     scale_items.append({
                         "one_c_id": scale_id,
@@ -3360,7 +3380,59 @@ def _prepare_1c_json(records: list, account_conflicts=None) -> tuple[list[dict],
                 })
             item["points"].append(point_item)
         prepared.append(item)
-    return prepared, skips.count
+    return prepared
+
+
+def _prepare_1c_json_for_db(
+    conn: sqlite3.Connection, records: list, skips: _OneCJsonSkips,
+) -> list[dict]:
+    def account_conflicts(one_c_id: str, number: str) -> bool:
+        return conn.execute(
+            "SELECT 1 FROM licschet WHERE one_c_id=? AND number<>? LIMIT 1",
+            (one_c_id, number),
+        ).fetchone() is not None
+
+    return _prepare_1c_json(records, account_conflicts, skips)
+
+
+def _summarize_1c_json(accounts: list[dict], skipped: int) -> dict[str, int]:
+    summary = {
+        "accounts_imported": len(accounts),
+        "points_imported": 0,
+        "meters_imported": 0,
+        "scales_imported": 0,
+        "zones_imported": 0,
+        "skipped": skipped,
+    }
+    for account in accounts:
+        summary["points_imported"] += len(account["points"])
+        for point in account["points"]:
+            summary["meters_imported"] += len(point["meters"])
+            for meter in point["meters"]:
+                summary["scales_imported"] += len(meter["scales"])
+                for scale in meter["scales"]:
+                    summary["zones_imported"] += len(scale["zones"])
+    return summary
+
+
+def preview_1c_json(payload: str | bytes) -> dict:
+    """Apply the import checks to a consistent DB snapshot without writing data."""
+    records = _load_1c_json(payload)
+    conn = get_conn()
+    try:
+        conn.execute("BEGIN")
+        skips = _OneCJsonSkips(preview=True)
+        prepared = _prepare_1c_json_for_db(conn, records, skips)
+        return {
+            "summary": _summarize_1c_json(prepared, skips.count),
+            "account_records": len(records),
+            "issues": skips.issues,
+            "warning_count": skips.warning_count,
+            "duplicate_account_positions": skips.duplicate_account_positions,
+            "duplicate_account_count": sum(map(len, skips.duplicate_account_positions)),
+        }
+    finally:
+        conn.close()
 
 
 def import_from_1c_json(payload: str | bytes) -> dict[str, int]:
@@ -3374,21 +3446,9 @@ def import_from_1c_json(payload: str | bytes) -> dict[str, int]:
     try:
         conn.execute("BEGIN IMMEDIATE")
 
-        def account_conflicts(one_c_id: str, number: str) -> bool:
-            return conn.execute(
-                "SELECT 1 FROM licschet WHERE one_c_id=? AND number<>? LIMIT 1",
-                (one_c_id, number),
-            ).fetchone() is not None
-
-        prepared, skipped = _prepare_1c_json(records, account_conflicts)
-        summary = {
-            "accounts_imported": len(prepared),
-            "points_imported": 0,
-            "meters_imported": 0,
-            "scales_imported": 0,
-            "zones_imported": 0,
-            "skipped": skipped,
-        }
+        skips = _OneCJsonSkips()
+        prepared = _prepare_1c_json_for_db(conn, records, skips)
+        summary = _summarize_1c_json(prepared, skips.count)
         for account in prepared:
             conn.execute(
                 # ФИО и адрес не приходят из 1С: существующие значения не трогаем.
@@ -3413,7 +3473,6 @@ def import_from_1c_json(payload: str | bytes) -> dict[str, int]:
                 point_row = conn.execute(
                     "SELECT id FROM metering_points WHERE one_c_id=?", (point["one_c_id"],)
                 ).fetchone()
-                summary["points_imported"] += 1
                 for meter in point["meters"]:
                     conn.execute(
                         "INSERT INTO metering_meters(one_c_id,metering_point_id,meter_number,differentiation_type_id,meter_type) "
@@ -3425,7 +3484,6 @@ def import_from_1c_json(payload: str | bytes) -> dict[str, int]:
                     meter_row = conn.execute(
                         "SELECT id FROM metering_meters WHERE one_c_id=?", (meter["one_c_id"],)
                     ).fetchone()
-                    summary["meters_imported"] += 1
                     for scale in meter["scales"]:
                         conn.execute(
                             "INSERT INTO metering_meter_scales(meter_id,one_c_id,name) VALUES(?,?,?) "
@@ -3436,7 +3494,6 @@ def import_from_1c_json(payload: str | bytes) -> dict[str, int]:
                             "SELECT id FROM metering_meter_scales WHERE meter_id=? AND one_c_id=?",
                             (meter_row["id"], scale["one_c_id"]),
                         ).fetchone()
-                        summary["scales_imported"] += 1
                         for zone in scale["zones"]:
                             conn.execute(
                                 "INSERT INTO metering_tariff_zones(scale_id,one_c_id,name,reading) "
@@ -3444,10 +3501,9 @@ def import_from_1c_json(payload: str | bytes) -> dict[str, int]:
                                 "name=excluded.name,reading=excluded.reading",
                                 (scale_row["id"], zone["one_c_id"], zone["name"], zone["reading"]),
                             )
-                            summary["zones_imported"] += 1
         conn.commit()
-        if skipped:
-            log.warning("Импорт JSON 1С: всего пропущено элементов %d", skipped)
+        if skips.count:
+            log.warning("Импорт JSON 1С: всего пропущено элементов %d", skips.count)
         log.info("Импорт JSON 1С завершён: %s", summary)
         return summary
     except Exception:
