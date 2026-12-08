@@ -418,8 +418,10 @@ def test_upload_page_advertises_json_file_types_and_actions(clean_db):
     assert b".xlsx" not in response.data
     assert "Импорт выгрузки 1С".encode() in response.data
     assert "предыдущее показание тарифной зоны".encode() in response.data
-    assert "Проверить файл".encode() in response.data
-    assert "Импортировать данные".encode() in response.data
+    assert "Поддерживаемые форматы — .txt и .json".encode() in response.data
+    check_label = "Предварительная проверка файла".encode()
+    import_label = "Загрузить и импортировать".encode()
+    assert response.data.index(check_label) < response.data.index(import_label)
     assert b"??" not in response.data
 
 
